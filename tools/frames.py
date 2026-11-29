@@ -71,8 +71,8 @@ def main():
                 waits.append((int(w[5]), w[2], int(w[3])))
             elif w[1] == 'u' and len(w) >= 4:
                 loads.append((int(w[3]), {int(a): int(b) for a, b in (x.split(':') for x in w[4:])}))
-        except ValueError:
-            pass
+        except (ValueError, IndexError):
+            pass                # a line the log's ring cut short ("tl:" alone, "tl: p" without its numbers)
     gestures.sort()
     frames.sort(key=lambda f: f[1])
     # every frame on the panel, with the drawing it came from

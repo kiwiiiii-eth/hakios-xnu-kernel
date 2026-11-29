@@ -17,7 +17,7 @@ ap.add_argument('--physbase', default='', help='hex: force XNU physical base (te
 ap.add_argument('--usb', action='store_true', help='make the loader stay resident and take commands over USB')
 ap.add_argument('--rdres', default='', help='hex size of a root image already placed at the resident address (QEMU)')
 # (a resident image the loader places itself: give it as an item, resident=FILE -- a boot with no host, from the phone's boot partition)
-ap.add_argument('--rdsrc', default='', help='darwin: the root image is the one in the darwin partition (oem darwinput), read by the loader at boot')
+ap.add_argument('--rdsrc', default='', help='darwin: the root image is the one in the darwin partition (oem darwinput), read by the loader at boot; flash: that image is the root where it lies (with root_ufs=ufs_darwin_sys), only its header checked')
 ap.add_argument('--installed', action='store_true', help='from the phone\'s own boot partition: the loader marks the slot successful and, should it come back, leaves the reset to U-Boot\'s install environment')
 ap.add_argument('--checkpoint', default='', help='kernel checkpoint to stop at; 999 = loader self test')
 ap.add_argument('--kernel-version', default='',

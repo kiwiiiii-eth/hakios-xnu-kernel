@@ -2607,7 +2607,8 @@ struct payload_info {
 	const uint8_t *resident;        /* ... or one the payload carries, which the loader puts there itself */
 	uint32_t resident_size;
 	const char *kernel_version;     /* kernel.ver: the version of the kernel in this payload (tools/kernel-version.py) */
-	const char *rdsrc;              /* rdsrc: "darwin": the root image is the one in darwin (oem darwinput), read at boot */
+	const char *rdsrc;              /* rdsrc: "darwin": the root image is the one in darwin (oem darwinput), read at boot;
+	                                 * "flash": that image is the root where it lies (root_ufs=), only its header is checked */
 	int installed;                  /* installed: from the phone's own boot partition (mk-installimg.sh), not a test */
 	int usb_mode;
 };
@@ -4152,6 +4153,142 @@ sysimg_put(const char *arg)
 	fb_reply("OKAY", "");
 }
 
+/*
+ * Issue #4: a phone without room in memory for the whole image (a 6 GB 6T: 2.5 GB of room, a 2.6 GB image) gets it
+ * into darwin in pieces. "oem darwinstart" clears the header; each "oem darwinpiece" writes the staged resident image
+ * ("oem ramdisk", then the download) after the pieces before it, each 8 MB read back, and carries the image's FNV-1a
+ * on over it; "oem darwinfinish [EPOCH]" writes the header last, as "oem darwinput" does, and says the FNV
+ * ("(bootloader) fnv ..."). Every piece but the last is whole blocks of 4096. Until the header is written darwin holds
+ * no image, so a stop half way leaves nothing the loader would boot.
+ */
+static struct {
+	int open;                       /* darwinstart done, no darwinfinish yet */
+	int tail;                       /* a piece that was not whole blocks came: it was the last */
+	uint64_t bytes, fnv, started;
+} sysimg_pieces;
+static uint8_t sysimg_scratch[4096] __attribute__((aligned(4096)));
+
+static void
+sysimg_piece_start(void)
+{
+	efi_block_io *bio = find_darwin();
+	const char *bad;
+
+	sysimg_pieces.open = 0;
+	if (bio == NULL) {
+		fb_reply("FAIL", "no darwin of the port's");
+		return;
+	}
+	memset(sysimg_block, 0, sizeof(sysimg_block));
+	if ((bad = sysimg_write_piece(bio, 0, sysimg_block, sizeof(sysimg_block), sysimg_scratch)) != NULL) {
+		print("sysimg: pieces: clearing the header: %s\n", bad);
+		fb_reply("FAIL", "clearing the header");
+		return;
+	}
+	bio->flush_blocks(bio);
+	sysimg_pieces.open = 1;
+	sysimg_pieces.tail = 0;
+	sysimg_pieces.bytes = 0;
+	sysimg_pieces.fnv = 0xcbf29ce484222325ULL;
+	sysimg_pieces.started = READ_SYSREG(CNTVCT_EL0);
+	print("sysimg: pieces: the header cleared, the image goes in piece by piece\n");
+	fb_reply("OKAY", "");
+}
+
+static void
+sysimg_piece_put(void)
+{
+	efi_block_io *bio = find_darwin();
+	uint8_t *img = (uint8_t *)(win_base + RESIDENT_RD_OFFSET), *scratch;
+	uint64_t bytes = resident_rd_size, padded;
+	const char *bad;
+	char text[64];
+
+	if (!sysimg_pieces.open || sysimg_pieces.tail) {
+		fb_reply("FAIL", sysimg_pieces.tail ? "the last piece came already" : "oem darwinstart first");
+		return;
+	}
+	if (bio == NULL || bytes == 0) {
+		fb_reply("FAIL", bio == NULL ? "no darwin of the port's" : "no piece staged: oem ramdisk, then the download");
+		return;
+	}
+	padded = (bytes + 4095) & ~4095ULL;
+	if (SYSIMG_OFFSET + sysimg_pieces.bytes + padded > BLOCK_WRITE_FIRST * 4096) {
+		fb_reply("FAIL", "the image is larger than darwin's system area");
+		return;
+	}
+	scratch = img + ((padded + SYSIMG_PIECE - 1) & ~(SYSIMG_PIECE - 1));
+	if ((uint64_t)(uintptr_t)scratch + SYSIMG_PIECE > win_base + win_size) {
+		fb_reply("FAIL", "no room to read back");
+		return;
+	}
+	if (padded != bytes) {
+		memset(img + bytes, 0, padded - bytes);     /* (the last block's tail; not part of the image's FNV) */
+	}
+	for (uint64_t done = 0; done < padded; done += SYSIMG_PIECE) {
+		uint64_t len = padded - done < SYSIMG_PIECE ? padded - done : SYSIMG_PIECE;
+
+		if ((bad = sysimg_write_piece(bio, SYSIMG_OFFSET + sysimg_pieces.bytes + done, img + done, len, scratch)) != NULL) {
+			print("sysimg: pieces: at byte %d of the image: %s\n", sysimg_pieces.bytes + done, bad);
+			sysimg_pieces.open = 0;
+			fb_reply("FAIL", "writing the piece");
+			return;
+		}
+		if (wdt_armed) {
+			wdt_pet();
+		}
+	}
+	bio->flush_blocks(bio);
+	sysimg_pieces.fnv = ufs_fnv(sysimg_pieces.fnv, img, bytes);
+	sysimg_pieces.bytes += bytes;
+	sysimg_pieces.tail = (bytes % 4096) != 0;
+	resident_rd_size = 0;
+	print("sysimg: pieces: %d bytes written and read back, %d of the image so far\n", bytes, sysimg_pieces.bytes);
+	sysimg_text(text, sizeof(text), "", sysimg_pieces.bytes >> 20, " MB of the image written");
+	fb_reply("INFO", text);
+	fb_reply("OKAY", "");
+}
+
+static void
+sysimg_piece_finish(const char *arg)
+{
+	static const char hex[] = "0123456789abcdef";
+	efi_block_io *bio = find_darwin();
+	struct sysimg_header h;
+	const char *bad;
+	char text[48] = "fnv ";
+
+	if (!sysimg_pieces.open || sysimg_pieces.bytes == 0 || bio == NULL) {
+		fb_reply("FAIL", "no pieces written: oem darwinstart, then oem darwinpiece for each");
+		return;
+	}
+	memset(&h, 0, sizeof(h));
+	h.magic = SYSIMG_MAGIC;
+	h.version = SYSIMG_VERSION;
+	h.offset = SYSIMG_OFFSET;
+	h.bytes = sysimg_pieces.bytes;
+	h.fnv = sysimg_pieces.fnv;
+	h.written_epoch = parse_number(arg, 10);
+	h.write_ms = (READ_SYSREG(CNTVCT_EL0) - sysimg_pieces.started) * 1000 / READ_SYSREG(CNTFRQ_EL0);
+	h.crc = sysimg_crc(&h);
+	memset(sysimg_block, 0, sizeof(sysimg_block));
+	memcpy(sysimg_block, &h, sizeof(h));
+	sysimg_pieces.open = 0;
+	if ((bad = sysimg_write_piece(bio, 0, sysimg_block, sizeof(sysimg_block), sysimg_scratch)) != NULL) {
+		print("sysimg: pieces: writing the header: %s\n", bad);
+		fb_reply("FAIL", "writing the header");
+		return;
+	}
+	bio->flush_blocks(bio);
+	print("sysimg: %d bytes written and read back in %d ms (in pieces), fnv %x\n", h.bytes, h.write_ms, h.fnv);
+	for (int i = 0; i < 16; i++) {
+		text[4 + i] = hex[(h.fnv >> (60 - 4 * i)) & 0xf];
+	}
+	text[20] = 0;
+	fb_reply("INFO", text);
+	fb_reply("OKAY", "");
+}
+
 /* the image in darwin into the resident area as the root image: 1, or 0 and the reason in the log */
 static int
 sysimg_load(void)
@@ -5151,7 +5288,14 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "oem readunit ")) {
 			read_unit_staged(cmd + 13);
 		} else if (starts_with(cmd, "oem darwinput")) {
+			sysimg_pieces.open = 0;
 			sysimg_put(cmd[13] == ' ' ? cmd + 14 : "0");
+		} else if (starts_with(cmd, "oem darwinstart")) {
+			sysimg_piece_start();
+		} else if (starts_with(cmd, "oem darwinpiece")) {
+			sysimg_piece_put();
+		} else if (starts_with(cmd, "oem darwinfinish")) {
+			sysimg_piece_finish(cmd[16] == ' ' ? cmd + 17 : "0");
 		} else if (starts_with(cmd, "oem darwininfo")) {
 			sysimg_info();
 		} else if (starts_with(cmd, "oem readpart ")) {
@@ -5626,8 +5770,28 @@ efi_main(efi_handle image, efi_system_table *st)
 			bs_info_add(BS_INFO_KERNEL, "  \x7f  root ");
 			bs_info_size(BS_INFO_KERNEL, pi.ramdisk_size);
 		}
+		/*
+		 * rdsrc=flash (lanes/rootfs-flash-plan.md F3): the root is darwin's image where it lies, the kernel's
+		 * /dev/ufs_darwin_sys (root_ufs=ufs_darwin_sys on its command line), so nothing is read into memory and a
+		 * phone with less of it (a 6 GB 6T, issue #4) has room. Its header is checked all the same, so that the slot
+		 * is marked and the kernel started only with an image there, as with rdsrc=darwin.
+		 */
+		int flash_ok = 1;
+
+		if (pi.rdsrc != NULL && str_eq(pi.rdsrc, "flash")) {
+			efi_block_io *bio = find_darwin();
+			struct sysimg_header h;
+
+			flash_ok = bio != NULL && sysimg_read_header(bio, &h);
+			if (flash_ok) {
+				print("loader: rdsrc=flash: the root is darwin's image on the flash, %d bytes, fnv %x; nothing read into memory\n",
+				    h.bytes, h.fnv);
+			}
+		}
 		if (pi.rdsrc != NULL && str_eq(pi.rdsrc, "darwin") && !sysimg_load()) {
 			print("loader: rdsrc=darwin, and no system image could be read from darwin: the kernel is not started\n");
+		} else if (!flash_ok) {
+			print("loader: rdsrc=flash, and darwin holds no system image whole: the kernel is not started\n");
 		} else {
 			/*
 			 * Installed (the payload says so: mk-installimg.sh, for the phone's boot partition): the slot that started

@@ -945,6 +945,7 @@ struct ufs_sysimg_header {                      /* the loader's struct sysimg_he
 static int ufs_sys_part = -1;
 static uint64_t ufs_sys_offset, ufs_sys_bytes;  /* where in darwin; the size rounded up to 4096, as the loader writes it */
 static uint32_t ufs_sys_bsize = 4096;
+static uint64_t ufs_sys_image_bytes, ufs_sys_image_fnv;   /* as the header has them (oem darwinput) */
 
 static bool
 ufs_is_sys(dev_t dev)
@@ -1014,6 +1015,79 @@ ufs_sys_ioctl(u_long cmd, caddr_t data)
 	}
 }
 
+extern void loader_log_line(const char *line);
+
+/* a line into the kernel's log and the loader's both: a check's result outlives the ring of the kernel's log */
+static void
+ufs_sys_say(const char *line)
+{
+	printf("%s", line);
+	loader_log_line(line);
+}
+
+/*
+ * ufs_sys_check=1 (60 s after the start, once the boot has settled) or 2 (at once): read the whole image through
+ * /dev/ufs_darwin_sys's path and compare its FNV-1a with the one the header keeps (the loader's, over the same bytes,
+ * when it wrote them), then 2000 reads of 16 KB at random places in it: whether the device gives the image, and how
+ * fast the flash is read this way (lanes/rootfs-flash-plan.md, F1 and F4). Reads only.
+ */
+static void
+ufs_sys_verify(void *arg, __unused wait_result_t wr)
+{
+	const uint64_t piece = 4ULL << 20;
+	uint64_t h = 0xcbf29ce484222325ULL, started, ns, rnd = 0x9e3779b97f4a7c15ULL, slowest = 0, t0;
+	uint8_t *buf;
+	char line[256];
+	int error = 0, errors = 0;
+
+	if (arg != NULL) {
+		IOSleep(60000);
+	}
+	buf = kalloc_data(piece, Z_WAITOK);
+	if (buf == NULL) {
+		ufs_sys_say("ufs: sys check: no memory for its buffer\n");
+		return;
+	}
+	started = mach_absolute_time();
+	for (uint64_t at = 0; at < ufs_sys_image_bytes; at += piece) {
+		uint64_t len = MIN(piece, ufs_sys_image_bytes - at);
+
+		if ((error = ufs_read((uint32_t)ufs_sys_part, ufs_sys_offset + at, buf, len)) != 0) {
+			snprintf(line, sizeof(line), "ufs: sys check: reading at byte %llu failed (%d)\n", at, error);
+			ufs_sys_say(line);
+			break;
+		}
+		for (uint64_t i = 0; i < len; i++) {
+			h = (h ^ buf[i]) * 0x100000001b3ULL;
+		}
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+	if (error == 0) {
+		snprintf(line, sizeof(line), "ufs: sys check: %llu bytes in %llu ms (%llu MB/s, the FNV counted in), FNV %016llx: %s\n",
+		    ufs_sys_image_bytes, ns / 1000000, ns ? (ufs_sys_image_bytes >> 20) * 1000000000ULL / ns : 0, h,
+		    h == ufs_sys_image_fnv ? "the image as it was written" : "NOT the header's");
+		ufs_sys_say(line);
+	}
+	started = mach_absolute_time();
+	for (int i = 0; i < 2000; i++) {
+		uint64_t at, one;
+
+		rnd = rnd * 6364136223846793005ULL + 1442695040888963407ULL;
+		at = ((rnd >> 16) % (ufs_sys_image_bytes / 16384)) * 16384;
+		t0 = mach_absolute_time();
+		if (ufs_read((uint32_t)ufs_sys_part, ufs_sys_offset + at, buf, 16384) != 0) {
+			errors++;
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &one);
+		slowest = MAX(slowest, one);
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+	snprintf(line, sizeof(line), "ufs: sys check: 2000 reads of 16 KB at random: %llu ms, %llu us each, the slowest %llu us, "
+	    "%d errors\n", ns / 1000000, ns / 2000 / 1000, slowest / 1000, errors);
+	ufs_sys_say(line);
+	kfree_data(buf, piece);
+}
+
 /* darwin's header read; /dev/ufs_darwin_sys made if it describes an image that lies inside darwin */
 static void
 ufs_sys_setup(void)
@@ -1050,10 +1124,21 @@ ufs_sys_setup(void)
 	ufs_sys_offset = h->offset;
 	ufs_sys_bytes = padded;
 	ufs_sys_part = part;
+	ufs_sys_image_bytes = h->bytes;
+	ufs_sys_image_fnv = h->fnv;
 	if (devfs_make_node(makedev(ufs_bmajor, UFS_SYS_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
 	    "ufs_darwin_sys") != NULL) {
+		uint32_t check = 0;
+
 		printf("ufs: /dev/ufs_darwin_sys: the system image in darwin, %llu bytes from byte %llu (FNV %016llx), "
 		    "read only\n", h->bytes, ufs_sys_offset, h->fnv);
+		if (PE_parse_boot_argn("ufs_sys_check", &check, sizeof(check)) && (check == 1 || check == 2)) {
+			thread_t thread;
+
+			if (kernel_thread_start(ufs_sys_verify, check == 1 ? (void *)1 : NULL, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+		}
 	} else {
 		ufs_sys_part = -1;
 	}

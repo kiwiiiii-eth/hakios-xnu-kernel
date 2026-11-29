@@ -301,6 +301,7 @@ RMI4_STEPS	arg	rmi4_steps	User space	k	hakios.rmi4.c
 RMI4_X	arg	rmi4_x	User space	k	hakios.rmi4.c	
 RMI4_Y	arg	rmi4_y	User space	k	hakios.rmi4.c	
 ROOT_APFS	arg	root_apfs	User space	u	init.c	the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read only
+ROOT_UFS	arg	root_ufs	Storage and APFS	k	hakios.ufs.c	
 RPMH_SHARED	arg	rpmh_shared	User space	k	hakios.platform.c	each driver's own value as before there was this (for telling what it changes)
 SERIAL	arg	serial	Loader	l	loader.c	
 SMALL_CORES	arg	small_cores	CPU, memory and boot	k	(patch)	
@@ -364,6 +365,7 @@ UFS_NATIVE_LEAVE	arg	ufs_native_leave	Storage and APFS	k	hakios.ufshc.c
 UFS_NATIVE_SLOTS	arg	ufs_native_slots	Storage and APFS	k	hakios.ufshc.c	
 UFS_NATIVE_SPIN	arg	ufs_native_spin	Storage and APFS	k	hakios.ufshc.c	
 UFS_PROBE	arg	ufs_probe	Loader	l	loader.c	
+UFS_SYS_CHECK	arg	ufs_sys_check	Storage and APFS	k	hakios.ufs.c	
 UI_LITE	arg	ui_lite	User space	u	inject_sb.c	the system's own "Reduce Transparency" and "Reduce Motion" (Settings, Accessibility), for this
 USTACKS	arg	ustacks	Debugging	k	user_exception_trace.c	
 USTACKS_AT	arg	ustacks_at	Debugging	k	user_exception_trace.c	

@@ -322,6 +322,7 @@ rmi4_steps	k
 rmi4_x	k
 rmi4_y	k
 root_apfs	u
+root_ufs	k
 rpmh_shared	k
 sb_delay	u
 serial	l
@@ -394,6 +395,7 @@ ufs_native_slots	k
 ufs_native_spin	k
 ufs_probe	l
 ufs_shared_pa	k
+ufs_sys_check	k
 ufs_write	kl
 ui_lite	u
 ustacks	k

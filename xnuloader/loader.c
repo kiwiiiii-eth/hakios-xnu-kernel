@@ -3862,6 +3862,55 @@ fb_reply(const char *code, const char *text)
 	usb_tx(usb_tx_buf, n);
 }
 
+/* s, then v in decimal, at p (for a reply's text: print would put it on the screen too); returns the end, unterminated */
+static char *
+put_text_dec(char *p, const char *s, uint64_t v)
+{
+	char tmp[24];
+	int i = 0;
+
+	while (*s) {
+		*p++ = *s++;
+	}
+	do {
+		tmp[i++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	while (i) {
+		*p++ = tmp[--i];
+	}
+	return p;
+}
+
+/*
+ * What the resident area can take: the memory window less RESIDENT_RD_OFFSET and the RAM the kernel keeps; 0 with no
+ * window. In 32 bits, as the answer to "download:" carries the size: a larger one would be answered as another size.
+ */
+static uint64_t
+resident_room(void)
+{
+	uint64_t room;
+
+	if (win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE) {
+		return 0;
+	}
+	room = win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE;
+	return room > 0xffffffffULL ? 0xffffffffULL : room;
+}
+
+/*
+ * Issue #4: a 6T whose memory window could not hold the 2.6 GB system image answered only "bad size". Into the log
+ * (then "oem log"): the sizes, the window and the firmware's memory map, so that a report carries all of it.
+ */
+static void
+print_no_room(uint64_t bytes)
+{
+	print("resident area: %d bytes asked for, room for %d: window %x..%x, the image from %x, %d MB kept for the kernel\n",
+	    bytes, resident_room(), win_base, win_base + win_size, win_base + RESIDENT_RD_OFFSET,
+	    RESIDENT_RD_RESERVE >> 20);
+	print_memory_map();
+}
+
 /* the boot screen of a phone that boots by itself (bootscreen.c): wanted on the one-shot path, with its command line */
 #include "bootscreen.c"
 static int bs_wanted;
@@ -4108,6 +4157,11 @@ sysimg_load(void)
 	if (!choose_window(&pi) || win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE ||
 	    h.bytes > win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE) {
 		print("sysimg: no room for %d bytes in the memory window\n", h.bytes);
+		if (win_size != 0) {
+			print_no_room(h.bytes);
+		} else {
+			print_memory_map();
+		}
 		return 0;
 	}
 	img = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
@@ -4967,10 +5021,22 @@ fb_command(char *cmd)
 			parse_payload(&pi, 0);
 			log_len = 0;
 			if (!choose_window(&pi) || win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE) {
-				fb_reply("FAIL", "no memory window");
+				if (win_size != 0) {
+					print_no_room(0);
+				} else {
+					print_memory_map();
+				}
+				fb_reply("FAIL", "no memory window (see oem log)");
 				return;
 			}
 			download_to_ramdisk = 1;
+			{
+				/* "room N": the bytes the next download may have, for the host to check its image against first */
+				char text[48];
+
+				*put_text_dec(text, "room ", resident_room()) = 0;
+				fb_reply("INFO", text);
+			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "download:")) {
 			uint64_t total = parse_number(cmd + 9, 16), got = 0;
@@ -4980,16 +5046,27 @@ fb_command(char *cmd)
 
 			download_to_ramdisk = 0;
 			if (to_ramdisk) {
-				limit = win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE;
-				/* the answer to "download:" carries the size in 32 bits: a larger one would be answered as another size */
-				if (limit > 0xffffffffULL) {
-					limit = 0xffffffffULL;
-				}
+				limit = resident_room();
 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 				resident_rd_size = 0;
 			}
 			if (total == 0 || total > limit) {
-				fb_reply("FAIL", "bad size");
+				/* "bad size: N MB, room for M MB": the sizes in the answer, the window and the memory map in the log */
+				char text[64];
+
+				if (to_ramdisk) {
+					print_no_room(total);
+				} else {
+					print("download: %d bytes asked for, room for %d at the payload\n", total, limit);
+				}
+				char *p = put_text_dec(put_text_dec(text, "bad size: ", total >> 20), " MB, room for ", limit >> 20);
+				const char *tail = " MB (see oem log)";
+
+				while (*tail) {
+					*p++ = *tail++;
+				}
+				*p = 0;
+				fb_reply("FAIL", text);
 				return;
 			}
 			/*

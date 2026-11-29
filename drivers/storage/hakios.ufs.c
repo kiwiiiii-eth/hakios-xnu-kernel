@@ -922,11 +922,155 @@ ufs_data_ioctl(u_long cmd, caddr_t data)
 	}
 }
 
+/*
+ * ---- /dev/ufs_darwin_sys: the system image in darwin, read only ----
+ *
+ * The image "oem darwinput" wrote (xnuloader/loader.c: a header in darwin's block 0, the image from its offset, 1 MB),
+ * as a block device of its own, byte for byte what the resident image (md0) holds once the loader has read it into
+ * memory: the root can be mounted off the flash instead (root_apfs=ufs_darwin_sys, userland/src/init.c's flash_root),
+ * and the 2.6 GB stay free for iOS (lanes/rootfs-flash-plan.md: a 6 GB 6T has no room for them, issue #4). Made when
+ * darwin's header says there is an image; mounting it changes nothing on the flash, and nothing else uses it.
+ */
+#define UFS_SYS_MINOR      (BLOCK_MAX_PARTS + 1)
+#define UFS_SYS_MAGIC      0x474d49535953484bULL   /* "HKSYSIMG", the loader's SYSIMG_MAGIC */
+
+struct ufs_sysimg_header {                      /* the loader's struct sysimg_header */
+	uint64_t magic;
+	uint32_t version, crc;
+	uint64_t offset, bytes, fnv;
+	uint64_t written_epoch, write_ms;
+	char note[64];
+};
+
+static int ufs_sys_part = -1;
+static uint64_t ufs_sys_offset, ufs_sys_bytes;  /* where in darwin; the size rounded up to 4096, as the loader writes it */
+static uint32_t ufs_sys_bsize = 4096;
+
+static bool
+ufs_is_sys(dev_t dev)
+{
+	return ufs_ready && ufs_sys_part >= 0 && (uint32_t)minor(dev) == UFS_SYS_MINOR;
+}
+
+static void
+ufs_sys_strategy(buf_t bp)
+{
+	uint64_t offset = (uint64_t)buf_blkno(bp) * ufs_sys_bsize, len = buf_count(bp);
+	caddr_t mapped;
+	int error;
+
+	if (!(buf_flags(bp) & B_READ)) {
+		buf_seterror(bp, EROFS);
+		buf_biodone(bp);
+		return;
+	}
+	if (offset >= ufs_sys_bytes) {
+		buf_seterror(bp, offset == ufs_sys_bytes ? 0 : EINVAL);
+		buf_setresid(bp, buf_count(bp));
+		buf_biodone(bp);
+		return;
+	}
+	len = MIN(len, ufs_sys_bytes - offset);
+	/* a page-in hands over pages with no kernel address yet: buf_map() gives them one */
+	if ((error = buf_map(bp, &mapped)) == 0) {
+		error = ufs_read((uint32_t)ufs_sys_part, ufs_sys_offset + offset, (uint8_t *)mapped, len);
+		buf_unmap(bp);
+	}
+	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
+	if (error) {
+		buf_seterror(bp, error);
+	}
+	buf_biodone(bp);
+}
+
+static int
+ufs_sys_ioctl(u_long cmd, caddr_t data)
+{
+	switch (cmd) {
+	case DKIOCGETBLOCKSIZE:
+		*(uint32_t *)data = ufs_sys_bsize;
+		return 0;
+	case DKIOCSETBLOCKSIZE:
+		if (*(uint32_t *)data < 512 || *(uint32_t *)data > 4096 ||
+		    (*(uint32_t *)data & (*(uint32_t *)data - 1)) != 0) {
+			return EINVAL;
+		}
+		ufs_sys_bsize = *(uint32_t *)data;
+		return 0;
+	case DKIOCGETPHYSICALBLOCKSIZE:
+		*(uint32_t *)data = 4096;
+		return 0;
+	case DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = ufs_sys_bytes / ufs_sys_bsize;
+		return 0;
+	case DKIOCISWRITABLE:
+		*(uint32_t *)data = 0;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+		*(uint64_t *)data = ufs_buffer_size / ufs_sys_bsize;
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+/* darwin's header read; /dev/ufs_darwin_sys made if it describes an image that lies inside darwin */
+static void
+ufs_sys_setup(void)
+{
+	struct ufs_sysimg_header *h;
+	uint8_t *block;
+	uint64_t size, padded;
+	int part = -1;
+
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0 &&
+		    !(ufs_page->part[i].flags & BLOCK_PART_UNIT) && ufs_page->part[i].unit == 0) {
+			part = (int)i;
+			break;
+		}
+	}
+	if (part < 0) {
+		return;
+	}
+	block = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	if (block == NULL || ufs_read((uint32_t)part, 0, block, 4096) != 0) {
+		printf("ufs: darwin's block 0 could not be read: no /dev/ufs_darwin_sys\n");
+		goto out;
+	}
+	h = (struct ufs_sysimg_header *)block;
+	size = ufs_part_bytes((uint32_t)part);
+	padded = (h->bytes + 4095) & ~4095ULL;
+	if (h->magic != UFS_SYS_MAGIC || h->version != 1 || h->bytes == 0 || h->offset < 4096 ||
+	    (h->offset & 4095) != 0 || h->offset > size || padded > size - h->offset) {
+		printf("ufs: darwin holds no system image (no header from oem darwinput, or one that does not fit): no "
+		    "/dev/ufs_darwin_sys\n");
+		goto out;
+	}
+	ufs_sys_offset = h->offset;
+	ufs_sys_bytes = padded;
+	ufs_sys_part = part;
+	if (devfs_make_node(makedev(ufs_bmajor, UFS_SYS_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
+	    "ufs_darwin_sys") != NULL) {
+		printf("ufs: /dev/ufs_darwin_sys: the system image in darwin, %llu bytes from byte %llu (FNV %016llx), "
+		    "read only\n", h->bytes, ufs_sys_offset, h->fnv);
+	} else {
+		ufs_sys_part = -1;
+	}
+out:
+	if (block != NULL) {
+		kfree_data(block, 4096);
+	}
+}
+
 /* ---- the devices ---- */
 
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
+	if (ufs_is_sys(dev)) {
+		return (flags & FWRITE) ? EROFS : 0;
+	}
 	if (ufs_is_data(dev)) {
 		if (flags & FWRITE) {
 			lck_mtx_lock(&ufs_write_mtx);
@@ -997,6 +1141,10 @@ ufs_strategy(buf_t bp)
 	uint64_t offset, len, size;
 	int error;
 
+	if (ufs_is_sys(buf_device(bp))) {
+		ufs_sys_strategy(bp);
+		return;
+	}
 	if (ufs_is_data(buf_device(bp))) {
 		ufs_data_strategy(bp);
 		return;
@@ -1036,6 +1184,9 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 {
 	uint32_t part = (uint32_t)minor(dev), native;
 
+	if (ufs_is_sys(dev)) {
+		return ufs_sys_ioctl(cmd, data);
+	}
 	if (ufs_is_data(dev)) {
 		return ufs_data_ioctl(cmd, data);
 	}
@@ -1081,6 +1232,9 @@ ufs_psize(dev_t dev)
 {
 	uint32_t part = (uint32_t)minor(dev);
 
+	if (ufs_is_sys(dev)) {
+		return (int)ufs_sys_bsize;
+	}
 	if (ufs_is_data(dev)) {
 		return (int)ufs_data_bsize;
 	}
@@ -2023,6 +2177,7 @@ hakios_ufs_init(void)
 			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
 		}
 	}
+	ufs_sys_setup();
 
 	/*
 	 * ufs_native=1: through this kernel's own driver instead, its own transfer list in the

@@ -29,6 +29,7 @@ void hakios_mpss_stop(void);
 void hakios_mpss_quiesce(void);
 void hakios_ddr_quiesce(void);
 void hakios_ufs_quiesce(void);
+int hakios_ufs_root_dev(dev_t *dev);
 void hakios_var_save_on_return(void);
 void hakios_mic_quiesce(void);
 void HakiosWLANStart(const char *interface, const uint8_t *address);
@@ -53,6 +54,7 @@ void hakios_buttons_init(void) {}
 void hakios_ufs_init(void) {}
 void hakios_ufs_report(__unused const char *when) {}
 bool hakios_ufs_dev(__unused dev_t dev) { return false; }
+int hakios_ufs_root_dev(__unused dev_t *dev) { return ENOENT; }        /* the root stays the RAM disk */
 void hakios_ufs_quiesce(void) {}
 void hakios_var_save_on_return(void) {}         /* no flash, so no data volume to save into it */
 #endif

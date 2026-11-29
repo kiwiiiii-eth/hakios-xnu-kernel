@@ -1063,6 +1063,38 @@ out:
 	}
 }
 
+/*
+ * root_ufs=ufs_darwin_sys (lanes/rootfs-flash-plan.md): the root is to be the system image on the flash. IOFindBSDRoot
+ * (iokit/bsddev/IOKitBSDInit.cpp) asks before the root is mounted, which is before hakios_input_init would have made
+ * the devices, so they are made here first. 0 with the device in *dev; else an errno, and the RAM disk is the root.
+ */
+void hakios_ufs_init(void);
+int hakios_ufs_root_dev(dev_t *dev);
+
+int
+hakios_ufs_root_dev(dev_t *dev)
+{
+	char name[32];
+
+	if (!PE_parse_boot_argn("root_ufs", name, sizeof(name)) || name[0] == 0) {
+		return ENOENT;
+	}
+	if (strcmp(name, "ufs_darwin_sys") != 0) {
+		printf("ufs: root_ufs=%s: only ufs_darwin_sys can be the root; the RAM disk is\n", name);
+		return EINVAL;
+	}
+	hakios_ufs_init();
+	if (!ufs_ready || ufs_sys_part < 0) {
+		printf("ufs: root_ufs=ufs_darwin_sys, but there is no such device (ufs=2 for the loader, an image in darwin): "
+		    "the RAM disk is the root\n");
+		return ENXIO;
+	}
+	*dev = makedev(ufs_bmajor, UFS_SYS_MINOR);
+	printf("ufs: the root is /dev/ufs_darwin_sys (%llu MB of darwin from byte %llu), read through the loader\n",
+	    ufs_sys_bytes >> 20, ufs_sys_offset);
+	return 0;
+}
+
 /* ---- the devices ---- */
 
 static int
@@ -2059,10 +2091,16 @@ ufs_gpt_dump(void)
 void
 hakios_ufs_init(void)
 {
+	static bool started;
 	uint64_t pa = 0, buffer_pa;
 	uint32_t check = 0, made = 0;
 	vm_offset_t base;
 
+	/* once: root_ufs= has it called before the root is mounted (hakios_ufs_root_dev), hakios_input_init after */
+	if (started) {
+		return;
+	}
+	started = true;
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
 	}

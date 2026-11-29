@@ -1915,10 +1915,19 @@ index 2b14eda8f68f..09337bad5b01 100644
 +#endif
      ")";
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 5219fb0d9ed6..29978e9cff43 100644
+index 5219fb0d9ed6..a00262236ae2 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -683,7 +683,14 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -651,6 +651,8 @@ do_reboot:
+ 	return true;
+ }
+ 
++extern "C" int hakios_ufs_root_dev(dev_t *dev);     /* drivers/storage/hakios.ufs.c; a stub without it */
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -683,7 +685,14 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  	assert(matching);
  	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
  
@@ -1934,7 +1943,56 @@ index 5219fb0d9ed6..29978e9cff43 100644
  		OSSafeReleaseNULL(service);
  	} else {
  		IOLog("!BSD\n");
-@@ -762,6 +769,17 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -742,6 +751,48 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		OSSafeReleaseNULL(regEntry);
+ 	}
+ 
++//
++//	HakiOS: root_ufs=ufs_darwin_sys -- the root off the phone's flash (drivers/storage/hakios.ufs.c): darwin's system
++//	image, byte for byte what the resident RAM disk would have held, so that its 2.6 GB stay free for iOS
++//	(lanes/rootfs-flash-plan.md; a 6 GB 6T has no room for them, issue #4). The payload's own small image becomes
++//	/dev/md1 as in a RAM boot, where stage0 mounts it, and "rd=md0" stays on the command line for launchd, which
++//	boots as from a RAM disk by it. A device that is not there leaves the RAM disk the root, as before.
++//
++	{
++		dev_t ufsRoot;
++
++		if (hakios_ufs_root_dev(&ufsRoot) == 0) {
++			if (!didRam) {
++				didRam = 1;
++				if ((regEntry = IORegistryEntry::fromPath( "/chosen/memory-map", gIODTPlane ))) {
++					OSData *rd0 = OSDynamicCast(OSData, regEntry->getProperty("RAMDisk"));
++					OSData *rd1 = OSDynamicCast(OSData, regEntry->getProperty("RAMDisk1"));
++					// the payload's image: RAMDisk1 when a resident image was loaded all the same, else RAMDisk
++					OSData *small = rd1 != NULL ? rd1 : rd0;
++
++					if (rd1 != NULL && rd0 != NULL && rd0->getLength() >= 2 * sizeof(uintptr_t)) {
++						uintptr_t *ramdParms = (uintptr_t *)rd0->getBytesNoCopy();
++						if (ramdParms[1] <= (((uint64_t)UINT_MAX) << 12)) {
++							(void)mdevadd(0, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);
++						}
++					}
++					if (small != NULL && small->getLength() >= 2 * sizeof(uintptr_t)) {
++						uintptr_t *ramdParms = (uintptr_t *)small->getBytesNoCopy();
++						if (ramdParms[1] <= (((uint64_t)UINT_MAX) << 12)) {
++							(void)mdevadd(1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);
++						}
++					}
++					regEntry->release();
++				}
++			}
++			strlcpy(rootName, "ufs_darwin_sys", rootNameSize);
++			IOLog("BSD root: %s, major %d, minor %d (root_ufs)\n", rootName, major(ufsRoot), minor(ufsRoot));
++			*root = ufsRoot;
++			*oflags = 0;
++			return kIOReturnSuccess;
++		}
++	}
++
+ //
+ //	See if we have a RAMDisk property in /chosen/memory-map.  If so, make it into a device.
+ //	It will become /dev/mdx, where x is 0-f.
+@@ -762,6 +813,17 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  #endif /* __LP64__ */
  				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);        /* Initialize it and pass back the device number */
  			}

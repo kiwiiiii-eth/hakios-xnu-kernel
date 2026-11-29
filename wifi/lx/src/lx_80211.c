@@ -699,7 +699,7 @@ restart_run(struct work_struct *work)
 	bzero(radio->ba, sizeof(radio->ba));
 	for (unsigned i = 0; i < 2; i++) {
 		if (*keys[i] != NULL) {
-			explicit_bzero((*keys[i])->key, 16);
+			explicit_bzero((*keys[i])->key, (*keys[i])->keylen);
 			kfree(*keys[i]);
 			*keys[i] = NULL;
 		}
@@ -903,9 +903,23 @@ say_heard(struct lx_radio *radio)
 		/* (nor is its address said: the BSSID of the user's own access point says where the user is) */
 		snprintf(address, sizeof(address), "%02x:%02x:%02x:%02x:%02x:%02x", network->sender[0], network->sender[1],
 		    network->sender[2], network->sender[3], network->sender[4], network->sender[5]);
-		printf("lx: heard: channel %3u (%u MHz) %4d dBm  %s  %s, %u times  \"%s\"\n", channel,
+		/* (of an RSN element: the cipher to everybody, the first one to each station, the first key management: 4 CCMP, 2 TKIP; 2 PSK, 8 SAE) */
+		char suites[24] = "";
+		const uint8_t *rsn = network->elements_length != 0 ? element(network->elements, network->elements_length, 48) : NULL;
+
+		if (rsn != NULL && rsn[1] >= 8) {
+			unsigned pairwise = rsn[1] >= 14 ? rsn[2 + 11] : 0, akm = 0;
+
+			if (rsn[1] >= 20) {
+				unsigned n = rsn[2 + 6] | rsn[2 + 7] << 8;
+
+				akm = 2 + 8 + 4 * n + 2 + 3 < 2 + rsn[1] ? rsn[2 + 8 + 4 * n + 2 + 3] : 0;
+			}
+			snprintf(suites, sizeof(suites), " g%u p%u a%u", rsn[2 + 5], pairwise, akm);
+		}
+		printf("lx: heard: channel %3u (%u MHz) %4d dBm  %s  %s%s, %u times  \"%s\"\n", channel,
 		    network->frequency, network->signal, wanted ? "xx:xx:xx:xx:xx:xx" : address, !(network->capability & 0x10) ? "open" :
-		    network->protected ? "RSN" : "protected", network->times, wanted ? "(the network that is wanted)" : name);
+		    network->protected ? "RSN" : "protected", suites, network->times, wanted ? "(the network that is wanted)" : name);
 	}
 	for (unsigned channel = 0; channel < nitems(on_channel); channel++) {
 		if (on_channel[channel] != 0) {
@@ -1678,8 +1692,8 @@ protection(const struct lx_target *target, unsigned *group_cipher)
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
 	}
-	if (*group_cipher != 4) {
-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
+	if (*group_cipher != 4 && *group_cipher != 2) {
+		return ("it ciphers frames to everybody with something other than CCMP or TKIP, which is not done here");
 	}
 	if (!ccmp) {
 		return ("it does not offer CCMP");
@@ -1693,24 +1707,34 @@ protection(const struct lx_target *target, unsigned *group_cipher)
 	return (NULL);
 }
 
-/* A key for the driver to give the firmware: CCMP, for frames between us and the access point or for the group's. */
+/*
+ * A key for the driver to give the firmware: CCMP (16 bytes), for frames between us and the access point or for the group's;
+ * or, for the group's only, TKIP (32 bytes: the key, then the access point's two Michael keys, its sending one first). The
+ * firmware checks a received frame with the key it names "receiving" (mac80211's layout: the key, then the sending and the
+ * receiving Michael key), which for a station is the access point's sending one: the two are swapped, as wpa_supplicant does.
+ */
 static struct ieee80211_key_conf *
-key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwise, int *error)
+key_set(struct lx_radio *radio, const uint8_t *key, unsigned length, unsigned index, bool pairwise, int *error)
 {
-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
+	bool tkip = length == 32 && !pairwise;
+	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 32, GFP_KERNEL);
 
 	if (conf == NULL) {
 		*error = -ENOMEM;
 		return (NULL);
 	}
-	conf->cipher = WLAN_CIPHER_SUITE_CCMP;
+	conf->cipher = tkip ? WLAN_CIPHER_SUITE_TKIP : WLAN_CIPHER_SUITE_CCMP;
 	conf->keyidx = (uint8_t)index;
-	conf->keylen = 16;
+	conf->keylen = tkip ? 32 : 16;
 	conf->iv_len = 8;
-	conf->icv_len = 8;
+	conf->icv_len = tkip ? 4 : 8;
 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	conf->link_id = -1;
 	memcpy(conf->key, key, 16);
+	if (tkip) {
+		memcpy(conf->key + 16, key + 24, 8);
+		memcpy(conf->key + 24, key + 16, 8);
+	}
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
@@ -1724,7 +1748,7 @@ key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise
 		mutex_lock(&radio->wiphy->mtx);
 		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
 		mutex_unlock(&radio->wiphy->mtx);
-		explicit_bzero((*conf)->key, 16);
+		explicit_bzero((*conf)->key, (*conf)->keylen);
 		kfree(*conf);
 		*conf = NULL;
 	}
@@ -1739,7 +1763,7 @@ group_rekey(struct work_struct *work)
 	int error = 0;
 
 	radio->rekeys++;
-	fresh = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
+	fresh = key_set(radio, radio->wpa.group, radio->wpa.group_length, radio->wpa.group_index, false, &error);
 	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
 	if (error != 0) {
 		/*
@@ -1747,7 +1771,7 @@ group_rekey(struct work_struct *work)
 		 * new configuration, which key_set() returns even then, is wiped and freed; nothing was installed to disable.
 		 */
 		if (fresh != NULL) {
-			explicit_bzero(fresh->key, 16);
+			explicit_bzero(fresh->key, fresh->keylen);
 			kfree(fresh);
 		}
 		return;
@@ -2150,9 +2174,9 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		goto out;
 	}
 	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
-	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
+	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 16, 0, true, &ret);
 	if (ret == 0) {
-		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
+		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_length, radio->wpa.group_index, false, &ret);
 	}
 	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
 	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
@@ -2818,7 +2842,7 @@ ap_handshake_received(struct lx_radio *radio, const uint8_t *frame, unsigned len
 			struct ieee80211_sta *keep = r->sta;
 
 			r->sta = NULL;
-			r->ap_group_key = key_set(r, r->ap_gtk, 1, false, &error);
+			r->ap_group_key = key_set(r, r->ap_gtk, 16, 1, false, &error);
 			r->sta = keep;
 		}
 		if (error == 0) {

@@ -318,7 +318,12 @@ get(struct apple80211req *request)
 		 * for a WPA2 network ("Unable to join").
 		 */
 		uint8_t bits[13] = { 0 };
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		/*
+		 * The join (__buildWPAIEForAssocation) checks the network's ciphers against these: a group cipher of TKIP needs
+		 * TKIP (1), or the join ends -3903 before it is sent; TKIP, its MIC (12) with it. (The 6T's home networks: RSN,
+		 * group TKIP, pairwise CCMP -- iOS 26's 4691fa2, here for 16.5, 11-29.)
+		 */
+		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));

@@ -5031,10 +5031,14 @@ fb_command(char *cmd)
 			}
 			download_to_ramdisk = 1;
 			{
-				/* "room N": the bytes the next download may have, for the host to check its image against first */
+				/*
+				 * "room N, window W MB": the bytes the next download may have, for the host to check its image against
+				 * first (at most 4 GiB - 1, which a download's size can say), and the memory window it is taken from
+				 */
 				char text[48];
+				char *p = put_text_dec(put_text_dec(text, "room ", resident_room()), ", window ", win_size >> 20);
 
-				*put_text_dec(text, "room ", resident_room()) = 0;
+				p[0] = ' ', p[1] = 'M', p[2] = 'B', p[3] = 0;
 				fb_reply("INFO", text);
 			}
 			fb_reply("OKAY", "");

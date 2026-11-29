@@ -46,6 +46,40 @@ if [ -d xnu-src/xnu-8796.121.2 ]; then
 	xnu/sync-drivers.sh xnu-src/xnu-8796.121.2 || exit 1
 	python3 tools/hakios-config.py kernel --tree xnu-src/xnu-8796.121.2 || exit 1
 fi
+# The WCN3990's message descriptions (tools/mk-wlfw10.sh) are a header in the build directory, where git does not keep
+# it: a tree made again by xnu/apply.sh has none, and without it mpss845's step 11 compiles to a line that says so -- a
+# kernel with no Wi-Fi, and with it no cellular data, that built without a word (29 November). With mpss845 in the
+# kernel the build stops instead (ALLOW_NO_WLFW=1 builds it all the same); and once the header is there and newer than
+# mpss845's object, that object is made again, since make took the header for no input of it when it was missing.
+if [ ! -f .config ] || grep -q '^CONFIG_HAKIOS_MPSS845=y' .config; then
+	wlfw=$(dirname "$KERNEL")/bsd/DEVELOPMENT/hakios.wlfw_ath10k.h
+	if [ ! -f "$wlfw" ] && [ -z "${ALLOW_NO_WLFW:-}" ]; then
+		# (mk-wlfw10.sh writes it into the build directory, which a first build has not made yet)
+		echo "make-kernel: no hakios.wlfw_ath10k.h in the build directory: tools/mk-wlfw10.sh makes it"
+		mkdir -p "$(dirname "$wlfw")"
+		if ! tools/mk-wlfw10.sh || [ ! -f "$wlfw" ]; then
+			echo "make-kernel: tools/mk-wlfw10.sh did not make $wlfw: without it this kernel has no Wi-Fi (ALLOW_NO_WLFW=1 builds it anyway)" >&2
+			exit 1
+		fi
+	fi
+	if [ -f "$wlfw" ] && [ -f "$(dirname "$wlfw")/hakios.mpss845.o" ] && [ "$wlfw" -nt "$(dirname "$wlfw")/hakios.mpss845.o" ]; then
+		touch xnu-src/xnu-8796.121.2/bsd/dev/hakios.mpss845.c
+		echo "make-kernel: hakios.wlfw_ath10k.h is newer than mpss845's object: mpss845 is compiled again"
+	fi
+fi
+# ath10k (the WCN3990's driver, through lx) is linked in from xnu-deps/build/ath10k/out/ath10k.o, which tools/mk-ath10k.sh
+# makes and make does not: a change to wifi/lx made after it would leave the kernel with the old driver, silently (the
+# TKIP fix, 29 November). With WIFI10 in the kernel, an object older than wifi/lx stops the build.
+if [ ! -f .config ] || grep -q '^CONFIG_HAKIOS_WIFI10=y' .config; then
+	ath10k=xnu-deps/build/ath10k/out/ath10k.o
+	if [ -f "$ath10k" ] && [ -z "${ALLOW_OLD_ATH10K:-}" ] &&
+	    newer=$(find wifi/lx -type f \( -name '*.c' -o -name '*.h' -o -name '*.patch' \) -newer "$ath10k" 2>/dev/null | head -3) &&
+	    [ -n "$newer" ]; then
+		echo "make-kernel: wifi/lx is newer than $ath10k ($(echo $newer)): run tools/mk-ath10k.sh first, with GNU sha256sum and" \
+		    "the hostbin's llvm-nm and llvm-size on PATH (ALLOW_OLD_ATH10K=1 builds with the old one anyway)" >&2
+		exit 1
+	fi
+fi
 log=${KERNEL_LOG:-xnu-build.log}
 ./xnu-build.sh -k "$@" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}

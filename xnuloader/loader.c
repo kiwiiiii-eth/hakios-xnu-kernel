@@ -2812,6 +2812,30 @@ print_memory_map(void)
 	}
 }
 
+/*
+ * The phone's RAM in MB, as the firmware's memory map adds up (every range but memory-mapped I/O): what install.sh
+ * tells a 6 GB 6T from an 8 GB one and a 10 GB McLaren by (an 8 GB one adds up to about 8130). 0 if the map is not had.
+ */
+static uint64_t
+ram_total_mb(void)
+{
+	static uint8_t map_buf[65536];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size, total = 0;
+	uint32_t desc_ver;
+
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		return 0;
+	}
+	for (uint64_t off = 0; off < map_size; off += desc_size) {
+		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+
+		if (d->type != 11 && d->type != 12) {   /* (EfiMemoryMappedIO, EfiMemoryMappedIOPortSpace) */
+			total += d->pages << 12;
+		}
+	}
+	return total >> 20;
+}
+
 static int
 choose_window(const struct payload_info *pi)
 {
@@ -5181,12 +5205,14 @@ fb_command(char *cmd)
 			download_to_ramdisk = 1;
 			{
 				/*
-				 * "room N, window W MB": the bytes the next download may have, for the host to check its image against
-				 * first (at most 4 GiB - 1, which a download's size can say), and the memory window it is taken from
+				 * "room N, window W MB, ram R MB": the bytes the next download may have, for the host to check its image
+				 * against first (at most 4 GiB - 1, which a download's size can say), the memory window it is taken from,
+				 * and the phone's RAM (install.sh: which 6T this is)
 				 */
-				char text[48];
+				char text[64];
 				char *p = put_text_dec(put_text_dec(text, "room ", resident_room()), ", window ", win_size >> 20);
 
+				p = put_text_dec(p, " MB, ram ", ram_total_mb());
 				p[0] = ' ', p[1] = 'M', p[2] = 'B', p[3] = 0;
 				fb_reply("INFO", text);
 			}

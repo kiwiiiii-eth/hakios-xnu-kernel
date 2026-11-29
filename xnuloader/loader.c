@@ -2755,6 +2755,12 @@ static struct {
 	uint32_t width, height, stride;
 } SCREEN;
 static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
+/*
+ * "oem memtop ADDR" (a test, issue #4): free memory at and above ADDR is left out of the window, as if the phone's RAM
+ * ended there. A 6T with 6 GB ends at 0x200000000, and U-Boot keeps its top 832 MB (on the 8 GB one, 29 November):
+ * "oem memtop 1cc000000" gives the window a 6 GB phone would have, on the 8 GB one. 0: not in force.
+ */
+static uint64_t mem_top_cap;
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static char last_result[64] = "idle";
 
@@ -2835,12 +2841,18 @@ choose_window(const struct payload_info *pi)
 				lo = pay_hi;
 			}
 		}
+		if (mem_top_cap != 0 && hi > mem_top_cap) {
+			hi = mem_top_cap;
+		}
 		lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
 		hi &= ~(BASE_ALIGN - 1);
 		if (hi > lo && hi - lo > best_size) {
 			best_base = lo;
 			best_size = hi - lo;
 		}
+	}
+	if (mem_top_cap != 0) {
+		print("memtop: free memory from %x on left out (a test)\n", mem_top_cap);
 	}
 	print("largest free block %x size %x\n", best_base, best_size);
 	if (pi->forced_base != 0) {
@@ -5201,6 +5213,18 @@ fb_command(char *cmd)
 			/* the firmware's memory map into the log (then "oem log" and fetch it) */
 			print_memory_map();
 			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem memtop")) {
+			/* "oem memtop ADDR" (hex; 0 to drop it): see mem_top_cap. Only before the window is chosen */
+			if (win_size != 0) {
+				fb_reply("FAIL", "the window is chosen already: start the loader again");
+			} else {
+				char text[48];
+
+				mem_top_cap = parse_number(cmd + 10 + (cmd[10] == ' '), 16);
+				*put_text_dec(text, "memtop MB ", mem_top_cap >> 20) = 0;
+				fb_reply("INFO", text);
+				fb_reply("OKAY", "");
+			}
 		} else if (starts_with(cmd, "oem log")) {
 			if (busy && running_live != NULL) {
 				compose_live_log(running_live, running_slide);

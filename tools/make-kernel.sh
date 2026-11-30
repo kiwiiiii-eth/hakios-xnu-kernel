@@ -45,6 +45,16 @@ fi
 if [ -d xnu-src/xnu-8796.121.2 ]; then
 	xnu/sync-drivers.sh xnu-src/xnu-8796.121.2 || exit 1
 	python3 tools/hakios-config.py kernel --tree xnu-src/xnu-8796.121.2 || exit 1
+	# Every hunk of xnu/hakios.patch is in the tree: xnu/apply.sh applies it once, when it makes the tree, so a hunk added
+	# to the patch since (in another tree, then merged) is missing here and the kernel builds without it -- the kernels of
+	# Beta 0.8.5 and 0.8.6 had no root_ufs (iokit/bsddev/IOKitBSDInit.cpp) and an install off the flash did not start.
+	# The two conf/files lists are made again by hakios-config.py. XNU_PATCH_CHECK=0 while a change in the tree is not
+	# exported yet (xnu/export.sh).
+	if [ "${XNU_PATCH_CHECK:-1}" != 0 ] &&
+	    ! git -C xnu-src/xnu-8796.121.2 apply -R --check --exclude=bsd/conf/files --exclude=iokit/conf/files ../../xnu/hakios.patch; then
+		echo "make-kernel: xnu-src/xnu-8796.121.2 lacks part of xnu/hakios.patch (above): apply it there, or XNU_PATCH_CHECK=0" >&2
+		exit 1
+	fi
 fi
 # The WCN3990's message descriptions (tools/mk-wlfw10.sh) are a header in the build directory, where git does not keep
 # it: a tree made again by xnu/apply.sh has none, and without it mpss845's step 11 compiles to a line that says so -- a

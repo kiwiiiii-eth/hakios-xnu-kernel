@@ -30,3 +30,8 @@ driver FG8998
 	requires BATTERY BUTTONS
 	help    the OnePlus 6T's battery: the PMI8998's fuel gauge and charger read through the PMIC arbiter (fg8998=0: off);
 	help    read only, handed to the BATTERY driver's power source
+
+driver REBOOT8998
+	file    bsd/dev/hakios.reboot8998.c
+	help    the OnePlus 6T's restart into ABL's fastboot (kern.hakios.reboot_to=bootloader, by root): the PM8998's
+	help    PON_SOFT_RB_SPARE written once, just before PSCI's reset; nothing written otherwise

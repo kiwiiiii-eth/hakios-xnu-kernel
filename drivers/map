@@ -29,6 +29,7 @@ gpu      bsd/dev/hakios.adreno.c
 gpu      bsd/dev/hakios.a630.c
 gpu      bsd/dev/hakios.dsibl.c
 power    bsd/dev/hakios.fg8998.c
+power    bsd/dev/hakios.reboot8998.c
 gpu      iokit/Kernel/hakios.gpu.cpp
 
 camera   bsd/dev/hakios.camera.c

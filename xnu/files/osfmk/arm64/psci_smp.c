@@ -392,10 +392,16 @@ psci_smp_stop_here(void)
 #define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_SYSTEM_RESET       0x84000009u
 
+extern void hakios_reboot_to_apply(bool reset);
+
 void
 psci_system_power(boolean_t reset)
 {
-	int64_t status = psci_call(reset ? PSCI_SYSTEM_RESET : PSCI_SYSTEM_OFF, 0, 0, 0);
+	int64_t status;
+
+	/* where the restart lands: the 6T's ABL fastboot, if root asked for it (kern.hakios.reboot_to, hakios.reboot8998.c) */
+	hakios_reboot_to_apply(reset != FALSE);
+	status = psci_call(reset ? PSCI_SYSTEM_RESET : PSCI_SYSTEM_OFF, 0, 0, 0);
 
 	printf("psci: %s refused: %lld\n", reset ? "SYSTEM_RESET" : "SYSTEM_OFF", status);
 }

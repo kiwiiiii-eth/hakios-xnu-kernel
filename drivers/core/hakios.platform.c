@@ -12,6 +12,7 @@
  *                  so that a run says what was in it (hakios.drivers.h is made by tools/hakios-config.py kernel).
  */
 #include <kern/locks.h>
+#include <stdbool.h>
 #include <kern/startup.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
@@ -42,6 +43,13 @@ void
 hakios_spmi_unlock(void)
 {
 	lck_spin_unlock(&spmi_lock);
+}
+
+/* ... for a caller that must not wait for ever: the end of a restart (hakios.reboot8998.c), true if taken */
+bool
+hakios_spmi_trylock(void)
+{
+	return lck_spin_try_lock(&spmi_lock) != FALSE;
 }
 
 /*

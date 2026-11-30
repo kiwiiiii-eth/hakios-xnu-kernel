@@ -103,6 +103,9 @@ CONFIG_HAKIOS_PMIC=y
 # the run handed back to the loader before the battery is flat (battery_stop=<percent>) [hakios.battguard.c]
 CONFIG_HAKIOS_BATTGUARD=y
 
+# the OnePlus 6T's restart into ABL's fastboot (kern.hakios.reboot_to=bootloader, by root): the PM8998's ... [hakios.reboot8998.c]
+# CONFIG_HAKIOS_REBOOT8998 is not set
+
 # the phone's UFS flash: a block device for each GPT partition (ufs=1, ufs=2), and the UFS host controller driven from ... [hakios.ufs.c, hakios.ufshc.c]
 CONFIG_HAKIOS_UFS=y
 

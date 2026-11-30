@@ -33,6 +33,7 @@ int hakios_ufs_root_dev(dev_t *dev);
 void hakios_var_save_on_return(void);
 void hakios_mic_quiesce(void);
 void HakiosWLANStart(const char *interface, const uint8_t *address);
+void hakios_reboot_to_apply(bool reset);
 
 #ifndef HAKIOS_VIRTIO_INPUT
 void hakios_virtio_input_init(void) {}
@@ -66,6 +67,10 @@ bool hakios_virtio_blk_dev(__unused dev_t dev) { return false; }
 
 #ifndef HAKIOS_DSIBL
 void hakios_dsibl_init(void) {}
+#endif
+
+#ifndef HAKIOS_REBOOT8998
+void hakios_reboot_to_apply(__unused bool reset) {}
 #endif
 
 #ifndef HAKIOS_FG8998

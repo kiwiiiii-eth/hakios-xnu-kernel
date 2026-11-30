@@ -2836,6 +2836,8 @@ ram_total_mb(void)
 	return total >> 20;
 }
 
+static int starts_with(const char *s, const char *prefix);
+
 static int
 choose_window(const struct payload_info *pi)
 {
@@ -2847,6 +2849,15 @@ choose_window(const struct payload_info *pi)
 
 	if (win_size != 0) {
 		return 1;
+	}
+	/* memtop=ADDR on the payload's command line: as "oem memtop ADDR", for a boot with no host to send it (a test) */
+	if (mem_top_cap == 0 && pi != NULL && pi->cmdline != NULL) {
+		for (const char *c = pi->cmdline; *c; c++) {
+			if ((c == pi->cmdline || c[-1] == ' ') && starts_with(c, "memtop=")) {
+				mem_top_cap = parse_number(c + 7, 16);
+				break;
+			}
+		}
 	}
 	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
 		print("GetMemoryMap failed\n");
@@ -5777,11 +5788,11 @@ efi_main(efi_handle image, efi_system_table *st)
 	 * if there is none whole, the kernel is not started (it would have no root) and the way back below is taken.
 	 */
 	if (have_payload) {
-		if (pi.rdsrc != NULL && str_eq(pi.rdsrc, "darwin")) {
+		if (pi.rdsrc != NULL && (str_eq(pi.rdsrc, "darwin") || str_eq(pi.rdsrc, "flash"))) {
 			struct gpt_unit u;
 			char slot[2] = { ab_active_slot(), 0 };
 
-			bs_wanted = 1;                      /* the boot screen while it is read (bootscreen.c) */
+			bs_wanted = 1;                      /* the boot screen while it is read, or checked (bootscreen.c) */
 			bs_cmdline = pi.cmdline;
 			/* the boot's facts at its bottom */
 			bs_info_set(BS_INFO_PHONE, PLAT == &platform_fajita ? "OnePlus 6T (fajita)" : PLAT->name);
@@ -5812,6 +5823,20 @@ efi_main(efi_handle image, efi_system_table *st)
 			if (flash_ok) {
 				print("loader: rdsrc=flash: the root is darwin's image on the flash, %d bytes, fnv %x; nothing read into memory\n",
 				    h.bytes, h.fnv);
+			}
+			/*
+			 * The boot screen, as when the image is read (an installed phone showed nothing of its own for these
+			 * seconds, and a boot that failed showed nothing either: issue #5): "Starting HakiOS" with the boot's
+			 * facts, or with DEBUG=1 (bootscreen=log) the loader's own last lines; "could not be loaded" without an
+			 * image. Nothing to read, so the bar is full at once.
+			 */
+			bootscreen_begin(bs_cmdline, flash_ok ? h.bytes : 0);
+			bootscreen_end(flash_ok);
+			if (flash_ok) {
+				bs_info_set(BS_INFO_DARWIN, "darwin: system image ");
+				bs_info_size(BS_INFO_DARWIN, h.bytes);
+				bs_info_add(BS_INFO_DARWIN, ", the root where it lies");
+				bs_log();
 			}
 		}
 		if (pi.rdsrc != NULL && str_eq(pi.rdsrc, "darwin") && !sysimg_load()) {

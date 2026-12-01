@@ -237,7 +237,7 @@ struct image {
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool painted;                   /* something has been drawn into it (it is a target in fact, not only in name) */
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
-	uint64_t sum;                   /* ... and what it added up to */
+	uint64_t part[8];               /* ... and what each eighth of it added up to (STILL_EVERY: surface_changed()) */
 	unsigned unchanged;             /* ... and how many looks in a row found it the same (surface_changed()) */
 	GLenum to, internal, format, type;
 	uint32_t plane, seed;
@@ -311,6 +311,9 @@ struct eagl {
 	/* a frame's worth */
 	unsigned calls, draws, triangles, uploads, clears, last_draws;
 	uint64_t upload_bytes, began, attaching, flushing;
+	uint64_t looking, refilling, compiling;  /* (a slow frame's line) in surface_changed(), surface_to_texture() at a bind, shaders */
+	unsigned made_shaders, made_programs, made_textures;
+	uint64_t made_import, made_hash, made_mirror, made_fill;        /* ... and a shown surface's new texture, by step */
 	uint64_t gpu_fill_bytes;        /* (gpu_fill) what the GPU copied from surfaces instead of this processor */
 	unsigned gpu_fills, fill_mirrors;
 	/* everything so far */
@@ -695,14 +698,49 @@ surface_shared(struct eagl *e, struct image *image)
  * if the sum has changed.
  * Most of them never change -- the wallpaper, the icons, the pictures CoreAnimation has made surfaces around
  * (MiniIOSurface's methodWrapClientImage) -- and adding all of them up every frame took more than half of the drawing
- * thread's time (glprof: the wallpaper alone is 11 MB). One that has been the same STILL_LOOKS looks in a row (about a
- * second) is looked at every STILL_EVERY frames only, each in a frame of its own (by its surface's number); the first
- * change seen makes it looked at every frame again. A still picture that does change is seen at most STILL_EVERY frames
- * late (67 ms); what keeps changing, a picture a program animates, is looked at every frame.
+ * thread's time (glprof: the wallpaper alone is 11 MB). One that has been the same STILL_LOOKS looks in a row (half a
+ * second) is still: one eighth of its memory (part[]) is looked at in every frame, in turn, so that all of it is in
+ * STILL_EVERY frames; the first change seen makes it looked at whole every frame again. A still picture that does change
+ * is seen at most STILL_EVERY frames late (133 ms); what keeps changing, a picture a program animates, is looked at
+ * whole every frame. The memory is added up by four sums side by side, the processor no longer waiting for each
+ * multiply before the next word. On the 6T (12-01): the one chain and every still picture whole in one frame of eight
+ * were half of the drawing thread's time in glprof, 7.7 to 8.0 ms a frame; this way 5.9 to 6.1. STILL_LOOKS was 120 (two
+ * seconds), and a picture that had just come (an application's snapshot, the wallpaper after the unlock) was looked at
+ * whole for two seconds, 8 to 14 ms of every frame.
  */
-#define STILL_LOOKS     120
+#define STILL_LOOKS     30
 #define STILL_EVERY     8
 static int still_seldom = 1;                    /* boot-arg glstill=0: every surface looked at every frame (for comparing) */
+
+static uint64_t
+sum_of(const uint8_t *base, size_t size, uint64_t sum)
+{
+	const uint64_t k = 0x9e3779b97f4a7c15ull;
+	uint64_t a = sum, b = sum ^ 0x5555555555555555ull, c = sum + k, d = ~sum, w0, w1, w2, w3;
+	size_t at = 0;
+
+	for (; at + 32 <= size; at += 32) {
+		memcpy(&w0, base + at, 8);
+		memcpy(&w1, base + at + 8, 8);
+		memcpy(&w2, base + at + 16, 8);
+		memcpy(&w3, base + at + 24, 8);
+		a = (a ^ w0) * k;
+		b = (b ^ w1) * k;
+		c = (c ^ w2) * k;
+		d = (d ^ w3) * k;
+		a ^= a >> 29;
+		b ^= b >> 29;
+		c ^= c >> 29;
+		d ^= d >> 29;
+	}
+	for (; at + 8 <= size; at += 8) {
+		memcpy(&w0, base + at, 8);
+		a = (a ^ w0) * k;
+		a ^= a >> 29;
+	}
+	return ((a * k ^ b) * k ^ c) * k ^ d;
+}
+
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
@@ -710,25 +748,35 @@ surface_changed(struct eagl *e, struct image *image)
 	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	uint64_t sum = size, word;
+	size_t eighth = (size / STILL_EVERY + 63) & ~(size_t)63;
+	uint64_t part[STILL_EVERY];
+	bool same = true;
 
 	if (image->looked == e->frames + 1 || base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
 		return false;
 	}
-	if (still_seldom && image->unchanged >= STILL_LOOKS && (e->frames + IOSurfaceGetID(surface)) % STILL_EVERY != 0) {
-		return false;
-	}
 	image->looked = e->frames + 1;
-	for (size_t at = 0; at + 8 <= size; at += 8) {
-		memcpy(&word, base + at, 8);
-		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
-		sum ^= sum >> 29;
+	if (still_seldom && image->unchanged >= STILL_LOOKS) {
+		/* a still picture: one eighth of it, in turn */
+		unsigned which = (e->frames + IOSurfaceGetID(surface)) % STILL_EVERY;
+		size_t from = which * eighth, to = from + eighth < size ? from + eighth : size;
+
+		if (from >= size || sum_of(base + from, to - from, size + which) == image->part[which]) {
+			return false;
+		}
 	}
-	if (sum == image->sum) {
+	/* all of it */
+	for (unsigned which = 0; which < STILL_EVERY; which++) {
+		size_t from = which * eighth, to = from + eighth < size ? from + eighth : size;
+
+		part[which] = from < size ? sum_of(base + from, to - from, size + which) : 0;
+		same = same && part[which] == image->part[which];
+	}
+	if (same) {
 		image->unchanged += image->unchanged < STILL_LOOKS;
 		return false;
 	}
-	image->sum = sum;
+	memcpy(image->part, part, sizeof(part));
 	image->unchanged = 0;
 	return true;
 }
@@ -1100,6 +1148,13 @@ show_texture(struct eagl *e, struct image *image)
 #define PROF_SHOWN      30
 #define PROF_DEPTH      9                       /* the program counter, the link register, seven callers from the frame chain */
 static unsigned prof_us;                        /* 0: no profile */
+/*
+ * Boot-arg glprof_flush=1 (with glprof=US): only the time a glFlush has been going for 3 ms or more, whether the thread is on
+ * a processor or waiting (the stack of a thread that waits is where it waits): what a slow frame's "handing on" is made of
+ * (the 6T, 12-01: 10.7 ms of the slow frames of an application closed with the home button, the kernel's part 1.4 ms).
+ */
+static int prof_flush;
+static volatile uint64_t prof_flush_since;      /* (glprof_flush) when the glFlush going on began, 0: none */
 static thread_t prof_thread;                    /* the drawing thread, the first that begins a frame */
 static struct {
 	uint64_t stack[PROF_DEPTH];
@@ -1114,69 +1169,146 @@ prof_by_count(const void *a, const void *b)
 	return (int)y->count - (int)x->count;
 }
 
+/*
+ * (glprof_flush) Mesa's driver thread: the threaded context hands the calls over to it (u_threaded_context.c, a queue
+ * called "gdrv"), and a glFlush waits for it to have done them all (tc_flush, _tc_sync): on the 6T, 12-01, two thirds of
+ * the slow glFlushes were that wait. Found by its name once it is there.
+ */
+#define PROF_DRIVERS    6
+static thread_t prof_drivers[PROF_DRIVERS];     /* every context has its own queue and thread: all of them */
+static unsigned prof_driver_count;
+
+static void
+prof_find_drivers(void)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+
+	for (unsigned i = 0; i < prof_driver_count; i++) {
+		mach_port_deallocate(mach_task_self(), prof_drivers[i]);
+	}
+	prof_driver_count = 0;
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		return;
+	}
+	for (mach_msg_type_number_t i = 0; i < count; i++) {
+		thread_extended_info_data_t info;
+		mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+
+		if (prof_driver_count < PROF_DRIVERS && thread_info(threads[i], THREAD_EXTENDED_INFO, (thread_info_t)&info,
+		    &info_count) == KERN_SUCCESS && strstr(info.pth_name, "gdrv") != NULL) {
+			prof_drivers[prof_driver_count++] = threads[i];
+			continue;
+		}
+		mach_port_deallocate(mach_task_self(), threads[i]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]));
+}
+
+/*
+ * One look at a thread: its stack into the table. `kind` (glprof_flush): 0 the drawing thread on a processor, 1 the drawing
+ * thread waiting, 2 the driver thread on a processor, 3 the driver thread waiting -- kept in the last place of the stack.
+ */
+static bool
+prof_take(thread_t thread, unsigned kind)
+{
+	arm_thread_state64_t state;
+	mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
+
+	if (thread_suspend(thread) != KERN_SUCCESS) {
+		return false;
+	}
+	kern_return_t got = thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &state_count);
+	thread_resume(thread);
+	if (got != KERN_SUCCESS) {
+		return false;
+	}
+	/*
+	 * The stack as far as PROF_DEPTH: the program counter, the link register (a leaf such as a system call's stub has
+	 * pushed no frame of its own) and the return addresses of the frame records the frame pointer leads through --
+	 * each checked to lie above the stack pointer and within a megabyte of it, and to go upwards, before it is read.
+	 */
+	uint64_t stack[PROF_DEPTH] = { arm_thread_state64_get_pc(state), arm_thread_state64_get_lr(state) };
+	uint64_t sp = arm_thread_state64_get_sp(state), fp = arm_thread_state64_get_fp(state), hash = 0;
+
+	for (unsigned depth = 2; depth < PROF_DEPTH && fp >= sp && fp < sp + (1u << 20) && (fp & 15) == 0; depth++) {
+		const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+
+		stack[depth] = record[1];
+		if (record[0] <= fp) {
+			break;
+		}
+		fp = record[0];
+	}
+	if (kind != 0) {
+		stack[PROF_DEPTH - 1] = kind;
+	}
+	for (unsigned depth = 0; depth < PROF_DEPTH; depth++) {
+		hash = (hash ^ stack[depth]) * 0x9e3779b97f4a7c15ull;
+	}
+	for (unsigned i = (unsigned)(hash >> 32) % PROF_SLOTS, probes = 0; probes < PROF_SLOTS; i = (i + 1) % PROF_SLOTS, probes++) {
+		if (prof_table[i].count == 0 || memcmp(prof_table[i].stack, stack, sizeof(stack)) == 0) {
+			memcpy(prof_table[i].stack, stack, sizeof(stack));
+			prof_table[i].count++;
+			break;
+		}
+	}
+	return true;
+}
+
+static bool
+prof_running(thread_t thread)
+{
+	thread_basic_info_data_t basic;
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+
+	return thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&basic, &count) == KERN_SUCCESS &&
+	       basic.run_state == TH_STATE_RUNNING;
+}
+
 static void *
 prof_main(__unused void *argument)
 {
+	static const char *const kinds[] = { "", " waiting", " driver", " driver waiting" };
 	unsigned taken = 0, looks = 0;
 
 	for (;;) {
-		thread_basic_info_data_t basic;
-		mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-		arm_thread_state64_t state;
-		mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
-
 		usleep(prof_us);
 		looks++;
-		if (thread_info(prof_thread, THREAD_BASIC_INFO, (thread_info_t)&basic, &count) != KERN_SUCCESS ||
-		    basic.run_state != TH_STATE_RUNNING) {
-			continue;
-		}
-		if (thread_suspend(prof_thread) != KERN_SUCCESS) {
-			continue;
-		}
-		kern_return_t got = thread_get_state(prof_thread, ARM_THREAD_STATE64, (thread_state_t)&state, &state_count);
-		thread_resume(prof_thread);
-		if (got != KERN_SUCCESS) {
-			continue;
-		}
-		/*
-		 * The stack as far as PROF_DEPTH: the program counter, the link register (a leaf such as a system call's stub has
-		 * pushed no frame of its own) and the return addresses of the frame records the frame pointer leads through --
-		 * each checked to lie above the stack pointer and within a megabyte of it, and to go upwards, before it is read.
-		 */
-		uint64_t stack[PROF_DEPTH] = { arm_thread_state64_get_pc(state), arm_thread_state64_get_lr(state) };
-		uint64_t sp = arm_thread_state64_get_sp(state), fp = arm_thread_state64_get_fp(state), hash = 0;
+		if (prof_flush) {
+			uint64_t since = prof_flush_since;
 
-		for (unsigned depth = 2; depth < PROF_DEPTH && fp >= sp && fp < sp + (1u << 20) && (fp & 15) == 0; depth++) {
-			const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
-
-			stack[depth] = record[1];
-			if (record[0] <= fp) {
-				break;
+			if (since == 0 || now_us() - since < 3000) {
+				continue;
 			}
-			fp = record[0];
-		}
-		for (unsigned depth = 0; depth < PROF_DEPTH; depth++) {
-			hash = (hash ^ stack[depth]) * 0x9e3779b97f4a7c15ull;
-		}
-		for (unsigned i = (unsigned)(hash >> 32) % PROF_SLOTS, probes = 0; probes < PROF_SLOTS; i = (i + 1) % PROF_SLOTS, probes++) {
-			if (prof_table[i].count == 0 || memcmp(prof_table[i].stack, stack, sizeof(stack)) == 0) {
-				memcpy(prof_table[i].stack, stack, sizeof(stack));
-				prof_table[i].count++;
-				break;
+			if (prof_driver_count == 0 || looks % 20000 == 0) {
+				prof_find_drivers();    /* (and again now and then: contexts come later) */
 			}
+			taken += prof_take(prof_thread, prof_running(prof_thread) ? 0 : 1);
+			/* every driver thread, on a processor or waiting (pf_sym.py leaves out the ones idle in their queue) */
+			for (unsigned i = 0; i < prof_driver_count; i++) {
+				taken += prof_take(prof_drivers[i], prof_running(prof_drivers[i]) ? 2 : 3);
+			}
+		} else {
+			if (!prof_running(prof_thread)) {
+				continue;
+			}
+			taken += prof_take(prof_thread, 0);
 		}
-		if (++taken < PROF_DUMP) {
+		if (taken < (prof_flush ? PROF_DUMP / 4 : PROF_DUMP)) {
 			continue;
 		}
 		/* the most frequent first, each as its image and the offset in it (dladdr: not while the thread was held) */
 		qsort(prof_table, PROF_SLOTS, sizeof(prof_table[0]), prof_by_count);
-		say("hakios-prof: %u samples of the drawing thread on a processor, in %u looks:\n", taken, looks);
-		for (unsigned i = 0; i < PROF_SHOWN && prof_table[i].count != 0; i++) {
+		say("hakios-prof: %u samples of the drawing thread %s, in %u looks:\n", taken,
+		    prof_flush ? "and Mesa's driver thread in a glFlush of 3 ms or more" : "on a processor", looks);
+		for (unsigned i = 0; i < PROF_SHOWN * (prof_flush ? 2 : 1) && prof_table[i].count != 0; i++) {
 			char line[1024];
-			int at = snprintf(line, sizeof(line), "hakios-prof: %.1f%%", 100.0 * prof_table[i].count / taken);
+			uint64_t kind = prof_flush && prof_table[i].stack[PROF_DEPTH - 1] < 4 ? prof_table[i].stack[PROF_DEPTH - 1] : 0;
+			int at = snprintf(line, sizeof(line), "hakios-prof: %.1f%%%s", 100.0 * prof_table[i].count / taken, kinds[kind]);
 
-			for (unsigned depth = 0; depth < PROF_DEPTH && prof_table[i].stack[depth] != 0 && at < (int)sizeof(line); depth++) {
+			for (unsigned depth = 0; depth < PROF_DEPTH - (kind ? 1 : 0) && prof_table[i].stack[depth] != 0 &&
+			    at < (int)sizeof(line); depth++) {
 				Dl_info where = { 0 };
 				const char *image = "?", *slash;
 				uint64_t offset = prof_table[i].stack[depth];
@@ -1359,12 +1491,16 @@ frame_end(struct eagl *e, bool finished)
 	if (e->triangles > e->most_triangles) {
 		e->most_triangles = e->triangles;
 	}
-	if (e->frames <= 40 || e->frames % 20 == 0) {
+	if (e->frames <= 40 || e->frames % 20 == 0 || (latency_lines && after - e->began >= 20000)) {
+		/* (and with touch_lat=1 every frame of 20 ms or more, with where its time went: what a slow frame is made of) */
 		say("hakios-gl: frame %u: %u GL calls, %u draws, %u triangles, %u clears; %u textures refilled from IOSurfaces "
 		    "(%llu KB); %u picture%s copied out, %u drawn in place; %llu us (%llu handing on, %llu waiting, %llu copying "
-		    "out), %llu before it for the IOSurfaces\n", e->frames, e->calls, e->draws, e->triangles, e->clears, e->uploads,
+		    "out), %llu before it for the IOSurfaces; %llu looking at surfaces, %llu refilling, %llu making %u shaders "
+		    "%u programs; %u new textures: %llu sharing, %llu adding up, %llu mirroring, %llu filling\n", e->frames, e->calls,
+		    e->draws, e->triangles, e->clears, e->uploads,
 		    e->upload_bytes >> 10, copied, copied == 1 ? "" : "s", in_place, after - e->began, e->flushing, waited - before,
-		    after - waited, e->attaching);
+		    after - waited, e->attaching, e->looking, e->refilling, e->compiling, e->made_shaders, e->made_programs,
+		    e->made_textures, e->made_import, e->made_hash, e->made_mirror, e->made_fill);
 	}
 	if (e->frames == 30 || e->frames % 200 == 0) {
 		summary(e);
@@ -1376,6 +1512,9 @@ frame_end(struct eagl *e, bool finished)
 	e->last_draws = e->draws;
 	e->calls = e->draws = e->triangles = e->uploads = e->clears = 0;
 	e->upload_bytes = e->attaching = e->flushing = 0;
+	e->looking = e->refilling = e->compiling = 0;
+	e->made_shaders = e->made_programs = e->made_textures = 0;
+	e->made_import = e->made_hash = e->made_mirror = e->made_fill = 0;
 }
 
 #ifndef GL_BLEND
@@ -1443,10 +1582,17 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		e->bound[e->unit] = texture;
 	}
-	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->shared &&
-	    (!image->target ? IOSurfaceGetSeed(image->surface) != image->seed || surface_changed(e, image) :
-	    image->wrapped && !image->painted && surface_changed(e, image))) {
-		surface_to_texture(e, image);
+	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->shared) {
+		uint64_t began = now_us(), looked;
+		bool again = !image->target ? IOSurfaceGetSeed(image->surface) != image->seed || surface_changed(e, image) :
+		    image->wrapped && !image->painted && surface_changed(e, image);
+
+		looked = now_us();
+		e->looking += looked - began;
+		if (again) {
+			surface_to_texture(e, image);
+			e->refilling += now_us() - looked;
+		}
 	}
 	EAGL_LEAVE(e, 0x30);
 }
@@ -3444,7 +3590,11 @@ my_glFlush(void *context)
 	}
 	clear_now(e);
 	began = now_us();
+	if (prof_flush && pthread_mach_thread_np(pthread_self()) == prof_thread) {
+		prof_flush_since = began;
+	}
 	glFlush();
+	prof_flush_since = 0;
 	e->flushing += now_us() - began;
 	frame_end(e, false);
 	EAGL_LEAVE(e, 0x2d8);
@@ -3996,9 +4146,13 @@ my_glCompileShader(void *context, GLuint shader)
 	GLint good = 0;
 	char said[1024] = "";
 
+	uint64_t began = now_us();
+
 	EAGL_ENTER(e, 0x12a8);
 	glCompileShader(shader);
 	glGetShaderiv(shader, GL_COMPILE_STATUS, &good);
+	e->compiling += now_us() - began;
+	e->made_shaders++;
 	e->shaders++;
 	if (!good) {
 		glGetShaderInfoLog(shader, sizeof(said), NULL, said);
@@ -4020,9 +4174,13 @@ my_glLinkProgram(void *context, GLuint program)
 	GLint good = 0;
 	char said[1024] = "";
 
+	uint64_t began = now_us();
+
 	EAGL_ENTER(e, 0x12c0);
 	glLinkProgram(program);
 	glGetProgramiv(program, GL_LINK_STATUS, &good);
+	e->compiling += now_us() - began;
+	e->made_programs++;
 	e->programs++;
 	if (!good) {
 		glGetProgramInfoLog(program, sizeof(said), NULL, said);
@@ -4175,10 +4333,21 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	}
 	image->wrapped = IOSurfaceGetPixelFormat(surface) == 0;
 	began = now_us();
+	e->made_textures++;
 	if (!surface_shared(e, image)) {
+		uint64_t t0 = now_us(), t1, t2;
+
+		e->made_import += t0 - began;
 		surface_changed(e, image);              /* (what it adds up to now) */
+		t1 = now_us();
 		(void)surface_fill_mirror(e, image);
+		t2 = now_us();
 		surface_to_texture(e, image);
+		e->made_hash += t1 - t0;
+		e->made_mirror += t2 - t1;
+		e->made_fill += now_us() - t2;
+	} else {
+		e->made_import += now_us() - began;
 	}
 	e->attaching += now_us() - began;
 	eagl_leave(e, 0x970);
@@ -4365,6 +4534,7 @@ install(void)
 		if ((argument = strstr(arguments, "glprof=")) != NULL) {
 			prof_us = (unsigned)strtoul(argument + 7, NULL, 10);    /* (frame_begin() starts the profile: prof_main()) */
 		}
+		prof_flush = strstr(arguments, "glprof_flush=1") != NULL;
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {
 			slow_calls_us = strtoull(argument + 7, NULL, 10);
 		}

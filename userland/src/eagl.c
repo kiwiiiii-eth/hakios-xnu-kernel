@@ -4489,6 +4489,14 @@ install(void)
 	if (class == Nil && dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_LAZY) != NULL) {
 		class = objc_getClass("EAGLContext");
 	}
+	{
+		/* where the two libraries are in this process: for putting names on the addresses of a crash's trace (systrace=1) */
+		Dl_info ours = { 0 }, mesa = { 0 };
+
+		dladdr((const void *)install, &ours);
+		dladdr((const void *)glFlush, &mesa);
+		say("hakios-gl: %s: libhakios.gl at %p, libOSMesa at %p\n", getprogname(), ours.dli_fbase, mesa.dli_fbase);
+	}
 	unsigned replaced = 0;
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;

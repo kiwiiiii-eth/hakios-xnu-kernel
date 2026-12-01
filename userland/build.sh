@@ -146,11 +146,16 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # (libhakios.tweaks is the tweak loader of the package manager's prefix, src/inject_tweaks.c: in
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
+# (libhakios.gl in an application: its OpenGL ES for CoreImage, which without Metal draws through EAGLContext's table of
+# functions (-getMacroContextPrivate) and calls into it whether it got one or not: Darwin's own OpenGL ES has no GPU here
+# and gives none, so Safari's long press on a picture -- BarcodeSupport looking for a QR code -- called address 0 (6T,
+# 12-01: CI::GLContext::init, glDisable). Every one of the 78 entries CoreImage takes is in src/eagl_slots.txt.)
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
+/redwood/lib/libhakios.gl.dylib MobileSafari
 /redwood/lib/libhakios.cc.dylib CommCenter"}
 [ -n "$BT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.bt.dylib BlueTool bluetoothd"

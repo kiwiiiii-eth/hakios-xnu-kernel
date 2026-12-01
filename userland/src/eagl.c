@@ -4481,6 +4481,14 @@ install(void)
 		{ "dealloc", (IMP)my_dealloc },
 	};
 	Class class = objc_getClass("EAGLContext");
+
+	/*
+	 * An application this is put into (userland/build.sh, INJECT: Safari, for CoreImage) may not have OpenGL ES loaded yet:
+	 * it is loaded here, so that the context its CoreImage makes later is one of ours from the start.
+	 */
+	if (class == Nil && dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_LAZY) != NULL) {
+		class = objc_getClass("EAGLContext");
+	}
 	unsigned replaced = 0;
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;

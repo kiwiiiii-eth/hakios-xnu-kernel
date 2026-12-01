@@ -2399,6 +2399,86 @@ caenv(void)
 	}
 }
 
+/*
+ * TrollStore, and what it installs: FrontBoard asks MIS whether an application's signature is good before it launches it
+ * (FBSSignatureValidationService). On a real 16.5 TrollStore's pass through CoreTrust's bug; here MIS finds no code
+ * signature in the ad hoc one, and fails with -50 on the original -> trust state 1, "Generic" -> RequestDenied, and the
+ * icon does nothing when touched (6T, 11-30: SpringBoard reads TrollStore.app/_CodeSignature/ and gives up; the kernel
+ * refused no call). The kernel checks no signatures anyway, so an application whose trust state is anything but
+ * "Trusted" is said to be trusted. NSStringFromFBSApplicationTrustState's names: 0 Unknown, 1 Generic, 2 Deny-Listed,
+ * 3 Profile Expired, 4 Profile Missing, 5 Profile Banned/Revoked, 6 Profile Needs Network Validation, 7 Needs Explicit
+ * User Trust, 8 Trusted, 9 Signature Version Unsupported.
+ */
+#define TRUST_TRUSTED   8
+static unsigned long (*original_trust_state)(id, SEL, id);
+static unsigned long (*original_legacy_trust_state)(id, SEL, id);
+static unsigned long (*original_unauthoritative_trust_state)(id, SEL);
+static unsigned trust_said;
+
+static void
+trust_say(id app, unsigned long state, const char *where)
+{
+	SEL bundle = sel_registerName("bundleIdentifier");
+	id identifier = app != nil && class_respondsToSelector(object_getClass(app), bundle) ?
+	    ((id (*)(id, SEL))objc_msgSend)(app, bundle) : nil;
+	const char *text = identifier != nil ? ((const char *(*)(id, SEL))objc_msgSend)(identifier, sel_registerName("UTF8String")) :
+	    NULL;
+
+	if (trust_said++ < 24) {
+		say("hakios: SpringBoard: %s: %s had trust state %lu: trusted\n", where, text ? text : "?", state);
+	}
+}
+
+static unsigned long
+trust_state(id self, SEL selector, id app)
+{
+	unsigned long state = original_trust_state(self, selector, app);
+
+	if (state != TRUST_TRUSTED) {
+		trust_say(app, state, "trustStateForApplication");
+		state = TRUST_TRUSTED;
+	}
+	return state;
+}
+
+static unsigned long
+legacy_trust_state(id self, SEL selector, id app)
+{
+	unsigned long state = original_legacy_trust_state(self, selector, app);
+
+	if (state != TRUST_TRUSTED) {
+		trust_say(app, state, "legacy trustStateForApplication");
+		state = TRUST_TRUSTED;
+	}
+	return state;
+}
+
+static unsigned long
+unauthoritative_trust_state(id self, SEL selector)
+{
+	unsigned long state = original_unauthoritative_trust_state(self, selector);
+
+	if (state != TRUST_TRUSTED) {
+		trust_say(self, state, "unauthoritativeTrustState");
+		state = TRUST_TRUSTED;
+	}
+	return state;
+}
+
+static void
+trust_hook(void)
+{
+	original_trust_state = (unsigned long (*)(id, SEL, id))replace_method("FBSSignatureValidationService",
+	    "trustStateForApplication:", 0x19b90b524UL, (IMP)trust_state);
+	original_legacy_trust_state = (unsigned long (*)(id, SEL, id))replace_method("FBSLegacySignatureValidationService",
+	    "trustStateForApplication:", 0x19b942b34UL, (IMP)legacy_trust_state);
+	original_unauthoritative_trust_state = (unsigned long (*)(id, SEL))replace_method("FBSApplicationInfo",
+	    "unauthoritativeTrustState", 0x19b903d04UL, (IMP)unauthoritative_trust_state);
+	say("hakios: SpringBoard: applications' trust: %s, legacy %s, unauthoritative %s\n",
+	    original_trust_state ? "always trusted" : "NOT replaced", original_legacy_trust_state ? "always trusted" : "NOT replaced",
+	    original_unauthoritative_trust_state ? "always trusted" : "NOT replaced");
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -2518,6 +2598,7 @@ hakios_springboard_init(void)
 		    sysctl_int("kern.hakios.cellular_dbm"), sysctl_int("kern.hakios.cellular_radio"));
 	}
 	cellular_hook();
+	trust_hook();
 	say("hakios: battery UI: shows%% %s, set-shows%% %s, bolt %s, chargePercent %s, setChargePercent %s, lockscreen ring %s\n",
 	    original_battery_view_shows_percentage ? "ok" : "NO",
 	    original_battery_view_set_shows_percentage ? "ok" : "NO",

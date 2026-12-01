@@ -44,6 +44,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" int proc_selfpid(void);
 
 extern "C" {
 /* drivers/gpu/hakios.adreno.c ("the GPU kept on"; declared in bsd/sys/hakios.input.h, which is not seen from here) */
@@ -987,7 +988,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	struct msm_gem_submit_cmd * cmds = NULL;
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
-	uint64_t began, nanos, again;
+	uint64_t began, nanos, again, asked, flushed_at, flushed_here = 0;
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -1005,6 +1006,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		ret = kIOReturnVMError;
 		goto out;
 	}
+	asked = mach_absolute_time();
 	IOLockLock(gGPULock);
 	/*
 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
@@ -1047,15 +1049,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				offset += length;
 			}
 			gGPUStat.flushed += b->size;
+			flushed_here += b->size;
 			continue;
 		} else if (!b->seen || !gGPUCached) {
 			continue;
 		}
 		hakios_gpu_to_memory(b->kernel, b->size);
 		gGPUStat.flushed += b->size;
+		flushed_here += b->size;
 	}
 	hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
-	gGPUStat.flushing += mach_absolute_time() - began;
+	flushed_at = mach_absolute_time();
+	gGPUStat.flushing += flushed_at - began;
 	gGPUStat.buffers += request->nr_bos;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
@@ -1074,6 +1079,24 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		words[count++] = cmds[i].size / 4;
 	}
 	request->fence = hakios_gpu_submit(addresses, words, count);
+	{
+		/*
+		 * "tl: QS PID at US: US waiting for the lock, US flushing KB, US to the ring, N buffers": a submission that took
+		 * 1 ms or more, and where its time went (the drawing thread's "handing on" in eagl.c's slow frames: 6T, 12-01;
+		 * the time, in microseconds of mach_absolute_time as the other "tl:" lines, tells the submissions of one frame)
+		 */
+		uint64_t submitted = mach_absolute_time(), all, lock, flush, ring, at;
+
+		absolutetime_to_nanoseconds(submitted - asked, &all);
+		if (gWaitLines && all >= NSEC_PER_MSEC) {
+			absolutetime_to_nanoseconds(began - asked, &lock);
+			absolutetime_to_nanoseconds(flushed_at - began, &flush);
+			absolutetime_to_nanoseconds(submitted - flushed_at, &ring);
+			absolutetime_to_nanoseconds(asked, &at);
+			hakios_tl("tl: QS %d at %llu: %llu waiting for the lock, %llu flushing %llu KB, %llu to the ring, %u buffers\n",
+			    proc_selfpid(), at / 1000, lock / 1000, flush / 1000, flushed_here >> 10, ring / 1000, request->nr_bos);
+		}
+	}
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
 		uint32_t big = 0, all_words = 0;

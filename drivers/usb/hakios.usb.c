@@ -33,6 +33,9 @@
  *   usb=2          ... and be a USB Ethernet device, ue0
  *   usb_after=<s>  when step 2 takes the controller (5 to 600; 40)
  *   usb_ecm=1      CDC-ECM instead of CDC-NCM (a Mac on macOS 26 makes no interface of ECM here: see the descriptors)
+ *   usb_ncaps=<n>  NCM's bmNetworkCapabilities (1: SetEthernetPacketFilter, the default; Linux sends 0x11)
+ *   usb_note=1     the speed notification before the connection one (Linux's order)
+ *   usb_maxseg=<n> wMaxSegmentSize (1514 to 1600; 1518)
  *
  * kern.hakios.usb: the link's state and counters.
  */
@@ -44,6 +47,7 @@
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <net/bpf.h>
 #include <net/ethernet.h>
@@ -366,39 +370,51 @@ usb_probe(void)
  * they split it (12-04, usbnet6: the DriverKit control driver left after 17 ms, the kernel's took the control interface,
  * the DriverKit data driver the data one, and no interface came of it); for NCM there is only the kernel's, as there is in
  * Windows 10 and later (UsbNcm) and Linux (cdc_ncm). CDC-ECM, Bergamota's choice, with usb_ecm=1.
+ * What a Mac's driver (AppleUSBNCM 5.0, macOS 26.6) wants before its interface runs: after its enable, IONetworkInterface
+ * sets the packet filter and the multicast list, and the driver turns down the first without SetEthernetPacketFilter in
+ * bmNetworkCapabilities and the second when the list is longer than wNumberMCFilters (IPv6 joins groups at once), each
+ * kIOReturnUnsupported, and the interface is disabled again: UP, never RUNNING (12-04, usbnet8-15, from the driver's code).
  * VID 0x1209 / PID 0x0001: pid.codes' test ID, for development only.
  */
 static const uint8_t ud_dev_desc[18] = {
 	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
 	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
 };
-static const uint8_t ud_cfg_desc[80] = {
-	9, 2, 80, 0, 2, 1, 0, 0x80, 250,                        /* configuration: 2 interfaces, 500 mA */
+static uint8_t ud_cfg_desc[] = {                             /* not const: usb_maxseg= */
+	9, 2, 88, 0, 2, 1, 0, 0x80, 250,                        /* configuration: 2 interfaces, 500 mA */
 	8, 0x0b, 0, 2, 0x02, 0x06, 0x00, 0,                     /* association: interfaces 0-1, CDC ECM */
 	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,                     /* interface 0: communication, ECM, 1 endpoint */
 	5, 0x24, 0x00, 0x10, 0x01,                              /* header: CDC 1.10 */
 	5, 0x24, 0x06, 0, 1,                                    /* union: control 0, data 1 */
-	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,     /* Ethernet: the address in string 4, segments of 1514 */
+	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xee, 0x05, 32, 0, 0,    /* Ethernet: the address in string 4, segments of 1518, 32 multicast filters */
 	7, 5, 0x82, 0x03, 16, 0, 4,                             /* 0x82 interrupt IN, 16 bytes, every 1 ms */
 	9, 4, 1, 0, 0, 0x0a, 0x00, 0x00, 0,                     /* interface 1, setting 0: data, no endpoints */
 	9, 4, 1, 1, 2, 0x0a, 0x00, 0x00, 0,                     /* interface 1, setting 1: two bulk endpoints */
 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                        /* 0x81 bulk IN, 512 */
 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                        /* 0x01 bulk OUT, 512 */
 };
-static const uint8_t ud_ncm_cfg_desc[86] = {
-	9, 2, 86, 0, 2, 1, 0, 0x80, 250,                        /* configuration: 2 interfaces, 500 mA */
+static uint8_t ud_ncm_cfg_desc[] = {                         /* not const: usb_ncaps=, usb_maxseg= */
+	9, 2, 94, 0, 2, 1, 0, 0x80, 250,                        /* configuration: 2 interfaces, 500 mA */
 	8, 0x0b, 0, 2, 0x02, 0x0d, 0x00, 0,                     /* association: interfaces 0-1, CDC NCM */
 	9, 4, 0, 0, 1, 0x02, 0x0d, 0x00, 0,                     /* interface 0: communication, NCM, 1 endpoint */
 	5, 0x24, 0x00, 0x10, 0x01,                              /* header: CDC 1.10 */
 	5, 0x24, 0x06, 0, 1,                                    /* union: control 0, data 1 */
-	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,     /* Ethernet: the address in string 4, segments of 1514 */
-	6, 0x24, 0x1a, 0x00, 0x01, 0x00,                        /* NCM 1.0, no optional requests */
+	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xee, 0x05, 32, 0, 0,    /* Ethernet: the address in string 4, segments of 1518, 32 multicast filters */
+	6, 0x24, 0x1a, 0x00, 0x01, 0x01,                        /* NCM 1.0; bmNetworkCapabilities (byte 54): SetEthernetPacketFilter */
 	7, 5, 0x82, 0x03, 16, 0, 4,                             /* 0x82 interrupt IN, 16 bytes, every 1 ms */
 	9, 4, 1, 0, 0, 0x0a, 0x00, 0x01, 0,                     /* interface 1, setting 0: data (NTB), no endpoints */
 	9, 4, 1, 1, 2, 0x0a, 0x00, 0x01, 0,                     /* interface 1, setting 1: two bulk endpoints */
 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                        /* 0x81 bulk IN, 512 */
 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                        /* 0x01 bulk OUT, 512 */
 };
+/*
+ * The sizes, as wTotalLength says them: with the arrays sized by hand at 80 and 86 the last 8 bytes of each were dropped
+ * without a word, the bulk OUT endpoint's descriptor and the last byte of the IN one, and a Mac found no OUT endpoint
+ * ("setupDataTransfers: ... OUT EP 0xff", enable 0xe00002bd: 12-04, usbnet19, in its kernel log).
+ */
+_Static_assert(sizeof(ud_cfg_desc) == 88, "ud_cfg_desc: wTotalLength");
+_Static_assert(sizeof(ud_ncm_cfg_desc) == 94, "ud_ncm_cfg_desc: wTotalLength");
+
 /*
  * GET_NTB_PARAMETERS: 16-bit blocks only, 16 KB each way, frames 4-aligned, up to 32 frames in a block from the computer
  * (wNtbOutMaxDatagrams: 0 is "no limit" in the spec and in Linux, but a Mac's driver made its own maximum of it 0 --
@@ -421,6 +437,7 @@ static struct {
 	enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS } state;
 	bool configured, running, ncm;
 	uint8_t data_alt, notify_stage;
+	uint32_t notes_read, tx_asks, dhcp_answers;
 	bool speed_due, link_due;               /* notifications still to send, one at a time (Linux f_ncm's ncm_notify) */
 	uint16_t ntb_seq;
 	bool xfer_active[6];
@@ -435,6 +452,17 @@ static struct {
 	int sleep_chan;
 } ud;
 static uint32_t ud_after_s = 40;
+static uint32_t ud_note_speed_first;            /* usb_note=1: CONNECTION_SPEED_CHANGE before NETWORK_CONNECTION (Linux) */
+
+/* microseconds since boot, for the order of things on the bus */
+static uint32_t
+ud_us(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (uint32_t)(ns / 1000);
+}
 static LCK_GRP_DECLARE(ud_lck_grp, "hakios-usb");
 static LCK_MTX_DECLARE(ud_lock, &ud_lck_grp);       /* the queue of frames out and the bulk IN endpoint */
 
@@ -573,7 +601,8 @@ ud_link_event(bool up)
 
 /*
  * The notifications on the interrupt endpoint, one at a time (a second StartTransfer while one is out is refused: 12-04,
- * usbnet7): CONNECTION_SPEED_CHANGE, then NETWORK_CONNECTION (connected), as Linux f_ncm sends them, when the computer
+ * usbnet7): NETWORK_CONNECTION (connected), then CONNECTION_SPEED_CHANGE (usb_note=1: the other way, as Linux f_ncm
+ * sends them; a Mac read only the first, the speed, in each of its 25 ms tries: usbnet13-14), when the computer
  * configures us and again each time it turns the data interface on, on an endpoint it reads every millisecond (a Mac turned the data interface
  * on and off four times in 25 ms and left it off, with the notifications read every 32 ms: 12-04, usbnet8-10). The next
  * goes out when the last is through (ud_event).
@@ -586,7 +615,7 @@ ud_notify_kick(void)
 	if (!ud.configured || ud.xfer_active[EP_INT]) {
 		return;
 	}
-	if (ud.speed_due) {
+	if (ud.speed_due && (ud_note_speed_first || !ud.link_due)) {
 		const uint32_t rate = 13u * 512u * 8u * 1000u * 8u;
 
 		ud.speed_due = false;
@@ -626,7 +655,7 @@ ud_configure(void)
 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG | (2u << 16), 0, 0, 0) ||
 	    ud_epcmd(EP_RX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_RX << 25), 0) ||
 	    ud_epcmd(EP_RX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
-	    ud_epcmd(EP_TX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3) | (1u << 17), (1u << 8) | ((uint32_t)EP_TX << 25), 0) ||
+	    ud_epcmd(EP_TX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3) | (1u << 17), (1u << 8) | (1u << 10) | ((uint32_t)EP_TX << 25), 0) ||
 	    ud_epcmd(EP_TX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
 	    ud_epcmd(EP_INT, DEPCMD_SETEPCONFIG, (3u << 1) | (16u << 3) | (2u << 17), (1u << 8) | (3u << 16) | ((uint32_t)EP_INT << 25), 0) ||
 	    ud_epcmd(EP_INT, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
@@ -653,7 +682,7 @@ ud_setup(void)
 	bool ok = true, data_in = (type & 0x80) != 0;
 
 	if (ud.setups++ < 60) {
-		say("usb: 2: setup %02x %02x %04x %04x %u\n", type, req, value, index, length);
+		say("usb: 2: setup %02x %02x %04x %04x %u at %u us\n", type, req, value, index, length, ud_us());
 	}
 	if ((type & 0x60) == 0x20 && ud.ncm && (type & 0x80)) {        /* NCM's GET requests */
 		if (req == 0x80) {                      /* GET_NTB_PARAMETERS */
@@ -662,6 +691,10 @@ ud_setup(void)
 			data[0] = 0; data[1] = 0; n = 2;
 		} else if (req == 0x85) {               /* GET_NTB_INPUT_SIZE */
 			data[0] = 0x00; data[1] = 0x40; data[2] = 0; data[3] = 0; n = 4;
+		} else if (req == 0x87) {               /* GET_MAX_DATAGRAM_SIZE: wMaxSegmentSize */
+			data[0] = ud_ncm_cfg_desc[44]; data[1] = ud_ncm_cfg_desc[45]; n = 2;
+		} else if (req == 0x89) {               /* GET_CRC_MODE: none */
+			data[0] = 0; data[1] = 0; n = 2;
 		} else {
 			ok = false;
 		}
@@ -734,8 +767,11 @@ ud_setup(void)
 	ud.state = EP0_DATA;
 	if (data_in) {
 		ud_start(1, UD_DATA, n < length ? n : length, TRBCTL_DATA);
+	} else if (length <= UD_NOTIFY - UD_DATA) {
+		/* a multiple of the 64-byte packets, all of it (SET_ETHERNET_MULTICAST_FILTERS: 6 bytes an address) */
+		ud_start(0, UD_DATA, (length + 63u) & ~63u, TRBCTL_DATA);
 	} else {
-		ud_start(0, UD_DATA, 64, TRBCTL_DATA);
+		ud_stall();
 	}
 }
 
@@ -747,12 +783,128 @@ ud_rx_arm(void)
 	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, ud.ncm ? UD_RX_MAX : UD_FRAME_MAX, TRBCTL_NORMAL);
 }
 
+/*
+ * A DHCP server of one lease on the link: the computer's DHCP client asks as soon as the link is up (a Mac does on its
+ * network service for the device) and gets 192.168.7.1/24, the phone being 192.168.7.2. No router and no DNS in it: the
+ * computer keeps its own way out (a Mac would otherwise put the link above its Wi-Fi). Link-local (169.254) alone was not
+ * enough: ARP went through but the phone never answered a ping from the Mac's own 169.254 address (12-04, usbnet21).
+ */
+#define UD_DHCP_CLIENT          0xc0a80701u     /* 192.168.7.1 */
+#define UD_DHCP_SERVER          0xc0a80702u     /* 192.168.7.2: ue0's address */
+
+static errno_t ud_if_output(ifnet_t ifp, mbuf_t m);
+
+static inline void
+put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+/* the frame at `at` is a DHCP request from the computer: answer it (OFFER to DISCOVER, ACK or NAK to REQUEST) */
+static bool
+ud_dhcp(uint32_t at, uint32_t len)
+{
+	const uint8_t *p = (const uint8_t *)(ud.dma + at);
+	uint32_t ihl, u, o, sum = 0;
+	uint8_t type = 0, reply;
+	bool want_other = false;
+	mbuf_t m = NULL;
+	uint8_t *r;
+
+	if (len < 14 + 20 + 8 + 240 || p[12] != 0x08 || p[13] != 0x00 || (p[14] >> 4) != 4) {
+		return false;
+	}
+	ihl = (uint32_t)(p[14] & 0xf) * 4;
+	u = 14 + ihl;
+	if (p[14 + 9] != 17 || u + 8 + 240 > len || p[u] != 0 || p[u + 1] != 68 || p[u + 2] != 0 || p[u + 3] != 67) {
+		return false;
+	}
+	u += 8;                                 /* the BOOTP message */
+	if (p[u] != 1 || p[u + 1] != 1 || p[u + 2] != 6 || p[u + 236] != 99 || p[u + 237] != 130 || p[u + 238] != 83 ||
+	    p[u + 239] != 99) {
+		return false;
+	}
+	for (o = u + 240; o < len && p[o] != 255;) {
+		if (p[o] == 0) {
+			o++;
+			continue;
+		}
+		if (o + 2 > len || o + 2 + p[o + 1] > len) {
+			break;
+		}
+		if (p[o] == 53 && p[o + 1] == 1) {
+			type = p[o + 2];
+		} else if (p[o] == 50 && p[o + 1] == 4) {       /* the address it asks for */
+			want_other = ((uint32_t)p[o + 2] << 24 | (uint32_t)p[o + 3] << 16 | (uint32_t)p[o + 4] << 8 | p[o + 5]) !=
+			    UD_DHCP_CLIENT;
+		}
+		o += 2 + p[o + 1];
+	}
+	if (type == 1) {
+		reply = 2;                      /* DISCOVER -> OFFER */
+	} else if (type == 3) {
+		reply = want_other ? 6 : 5;     /* REQUEST -> ACK, or NAK for an address of another network */
+	} else {
+		return type != 0;               /* RELEASE, DECLINE, INFORM: nothing to say */
+	}
+	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 ||
+	    !(mbuf_flags(m) & MBUF_EXT)) {
+		if (m != NULL) {
+			mbuf_freem(m);
+		}
+		return true;
+	}
+	r = (uint8_t *)mbuf_data(m);
+	memset(r, 0, 14 + 20 + 8 + 300);
+	memset(r, 0xff, 6);                     /* to everyone: the client has no address yet */
+	memcpy(r + 6, ud_phone_mac, 6);
+	r[12] = 0x08;
+	r[14] = 0x45; r[16] = 0x01; r[17] = 0x48; r[22] = 64; r[23] = 17;      /* 328 bytes, TTL 64, UDP */
+	put32(r + 26, UD_DHCP_SERVER);
+	put32(r + 30, 0xffffffffu);
+	for (int i = 14; i < 34; i += 2) {
+		sum += (uint32_t)r[i] << 8 | r[i + 1];
+	}
+	sum = (sum & 0xffff) + (sum >> 16);
+	sum = (sum & 0xffff) + (sum >> 16);
+	r[24] = (uint8_t)(~sum >> 8); r[25] = (uint8_t)~sum;
+	r[35] = 67; r[37] = 68; r[38] = 0x01; r[39] = 0x34;                    /* ports 67 -> 68, 308 bytes, no checksum */
+	uint8_t *b = r + 42;
+	b[0] = 2; b[1] = 1; b[2] = 6;
+	memcpy(b + 4, p + u + 4, 4);            /* xid */
+	memcpy(b + 10, p + u + 10, 2);          /* flags */
+	if (reply != 6) {
+		put32(b + 16, UD_DHCP_CLIENT);
+	}
+	memcpy(b + 28, p + u + 28, 16);         /* chaddr */
+	b[236] = 99; b[237] = 130; b[238] = 83; b[239] = 99;
+	o = 240;
+	b[o++] = 53; b[o++] = 1; b[o++] = reply;
+	b[o++] = 54; b[o++] = 4; put32(b + o, UD_DHCP_SERVER); o += 4;
+	if (reply != 6) {
+		b[o++] = 51; b[o++] = 4; put32(b + o, 86400); o += 4;           /* a day */
+		b[o++] = 1; b[o++] = 4; put32(b + o, 0xffffff00u); o += 4;      /* /24 */
+	}
+	b[o] = 255;
+	mbuf_setlen(m, 14 + 20 + 8 + 300);
+	mbuf_pkthdr_setlen(m, 14 + 20 + 8 + 300);
+	if (ud.dhcp_answers++ < 8) {
+		say("usb: 2: DHCP %s from the computer: %s\n", type == 1 ? "DISCOVER" : "REQUEST",
+		    reply == 2 ? "offered 192.168.7.1" : reply == 5 ? "192.168.7.1 is its address" : "NAK (it asked for another)");
+	}
+	ud_if_output(ud.ifp, m);
+	return true;
+}
+
 /* one Ethernet frame that has arrived, at `at` in the DMA memory, to ue0 */
 static void
 ud_rx_frame(uint32_t at, uint32_t len)
 {
 	mbuf_t m = NULL;
 
+	if (ud.ifp != NULL && ud_dhcp(at, len)) {
+		return;
+	}
 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN &&
 	    mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 && mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
 	    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
@@ -1082,7 +1234,17 @@ ud_event(uint32_t ev)
 		ud.xfer_active[ep] = false;             /* XferComplete: the one TRB is done */
 	}
 	if (ep == EP_INT && type == 1) {
+		if (ud.notes_read++ < 16) {
+			say("usb: 2: notification %#x read at %u us\n", ((const uint8_t *)(ud.dma + UD_NOTIFY))[1], ud_us());
+		}
 		ud_notify_kick();
+		return;
+	}
+	if (ep == EP_TX && type == 3) {
+		/* XferNotReady on bulk IN: the computer is asking for frames (its reads are out), nothing queued */
+		if (ud.tx_asks++ < 8) {
+			say("usb: 2: the computer reads bulk IN at %u us (alt %u)\n", ud_us(), ud.data_alt);
+		}
 		return;
 	}
 	if (ep == EP_RX && type == 1) {
@@ -1247,6 +1409,29 @@ ud_start_thread(__unused void *arg, __unused wait_result_t wr)
 	uint32_t ecm = 0;
 
 	ud.ncm = !(PE_parse_boot_argn("usb_ecm", &ecm, sizeof(ecm)) && ecm != 0);
+	/*
+	 * bmNetworkCapabilities: a Mac's IONetworkInterface sets the packet filter right after the driver's enable, and with
+	 * 0 here (no SetEthernetPacketFilter) that failed and took enable back four times in 25 ms, the interface UP but never
+	 * RUNNING (12-04, usbnet8-13: configd's four SIOCSIFFLAGS, each a data setting on and off). 0x01 by default; Linux f_ncm 0x11.
+	 */
+	{
+		uint32_t ncaps;
+
+		uint32_t maxseg;
+
+		PE_parse_boot_argn("usb_note", &ud_note_speed_first, sizeof(ud_note_speed_first));
+		/*
+		 * wMaxSegmentSize (bytes 44-45 of either descriptor): the Mac's setMaxPacketSize takes 1518 to wMaxSegmentSize + 4
+		 * and turns down the rest, so 1514 left it one size only. 1518 by default; usb_maxseg= to try others.
+		 */
+		if (PE_parse_boot_argn("usb_maxseg", &maxseg, sizeof(maxseg)) && maxseg >= 1514 && maxseg <= 1600) {
+			ud_ncm_cfg_desc[44] = ud_cfg_desc[44] = (uint8_t)maxseg;
+			ud_ncm_cfg_desc[45] = ud_cfg_desc[45] = (uint8_t)(maxseg >> 8);
+		}
+		if (PE_parse_boot_argn("usb_ncaps", &ncaps, sizeof(ncaps))) {
+			ud_ncm_cfg_desc[54] = (uint8_t)ncaps;
+		}
+	}
 	ud_sleep_ms(ud_after_s * 1000);
 	ud.dwc = usb_dwc;
 	ud.qs = usb_qs;

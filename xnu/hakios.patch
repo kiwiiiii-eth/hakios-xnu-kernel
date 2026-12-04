@@ -119,10 +119,10 @@ index 4b83160780c3..8997af1f0e1b 100644
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..c296bedfa248 100644
+index 44274016a4cf..97397c45a40c 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,65 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,68 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
@@ -168,6 +168,7 @@ index 44274016a4cf..c296bedfa248 100644
 +bsd/dev/hakios.ipa.c                     optional hakios_cell
 +bsd/dev/hakios.mpss.c                    optional hakios_modem
 +bsd/dev/hakios.mpss845.c                 optional hakios_mpss845
++bsd/dev/hakios.qmux.c                    optional hakios_baseband
 +bsd/dev/hakios.virtio_net.c              optional hakios_virtio_net
 +bsd/dev/hakios.battery.c                 optional hakios_battery
 +bsd/dev/hakios.cpufreq.c                 optional hakios_cpufreq
@@ -175,9 +176,11 @@ index 44274016a4cf..c296bedfa248 100644
 +bsd/dev/hakios.pmic.c                    optional hakios_pmic
 +bsd/dev/hakios.battguard.c               optional hakios_battguard
 +bsd/dev/hakios.fg8998.c                  optional hakios_fg8998
++bsd/dev/hakios.reboot8998.c              optional hakios_reboot8998
 +bsd/dev/hakios.ufs.c                     optional hakios_ufs
 +bsd/dev/hakios.ufshc.c                   optional hakios_ufs
 +bsd/dev/hakios.virtio_blk.c              optional hakios_virtio_blk
++bsd/dev/hakios.usb.c                     optional hakios_usb
 +bsd/dev/hakios.lx.c                      optional hakios_wifilx
 +bsd/dev/hakios.sta.c                     optional hakios_wifilx
 +bsd/dev/hakios.apple80211.c              optional hakios_wifilx
@@ -188,7 +191,7 @@ index 44274016a4cf..c296bedfa248 100644
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +214,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +217,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -241,7 +244,7 @@ index 44274016a4cf..c296bedfa248 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -361,6 +466,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +469,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -249,7 +252,7 @@ index 44274016a4cf..c296bedfa248 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -383,6 +489,7 @@ bsd/kern/kern_debug.c			standard
+@@ -383,6 +492,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -2025,10 +2028,10 @@ index 83259ebf9835..8864e5c7cc41 100644
  DOCONFDEPS += $(MASTERCONFDIR)/MASTER.$(DOCONF_ARCH_CONFIG_LC).$(CURRENT_MACHINE_CONFIG_LC)
  endif
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 5fb0a52062e0..ea33d279414f 100644
+index 5fb0a52062e0..306315892768 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -79,6 +79,19 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -79,6 +79,20 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -2040,6 +2043,7 @@ index 5fb0a52062e0..ea33d279414f 100644
 +iokit/Kernel/hakios.bluetooth.cpp        optional hakios_bt3990 iokitcpp
 +iokit/Kernel/hakios.gpu.cpp              optional hakios_gpuservice iokitcpp
 +iokit/Kernel/hakios.hidresource.cpp      optional hakios_hidresource iokitcpp
++iokit/Kernel/hakios.baseband.cpp         optional hakios_baseband iokitcpp
 +iokit/Kernel/hakios.battery.cpp          optional hakios_battery iokitcpp
 +iokit/Kernel/hakios.wlan.cpp             optional hakios_wifilx iokitcpp
 +# end of the HakiOS drivers

@@ -29,17 +29,73 @@
  #endif /* hfs_iokit_h */
 --- a/bsd/hfs/hfs_vfsops.c
 +++ b/bsd/hfs/hfs_vfsops.c
-@@ -2622,6 +2622,10 @@
+@@ -2621,6 +2621,10 @@
+ #endif
  
  	journal_init();
- 
++
 +	/* HakiOS: built in, so what the kext's start() did after vfs_fsadd() is done here */
 +	hfs_init_zones();
 +	hfs_sysctl_register();
-+
+ 
  	return (0);
  }
+--- a/bsd/hfs/hfs_vnops.c
++++ b/bsd/hfs/hfs_vnops.c
+@@ -4472,8 +4472,43 @@
  
+ 	return hfs_vnop_renamex (&vrx);
+ }
++
+ 
+ 
++/*
++ * hakios: renamex_np(RENAME_SWAP) on HFS+, which Apple's HFS turns down (ENOTSUP) and APFS does not. iOS writes a file
++ * atomically by writing a new one beside it and swapping the two: usermanagerd's persona manifest and user sessions
++ * (/private/var/keybags/persona.kb, usersession.kb) were written once and never again ("Failed to atomically swap writing
++ * file: Operation not supported"), and the personal persona it made at --init was lost with them (12-04, files7).
++ * Two regular files swap through exchangedata's machinery: ExchangeFileIDs swaps the catalog records and the cnodes
++ * swap their descriptors, so each vnode keeps its content and takes the other's name -- what a swap is. The VFS then
++ * names fvp after the target (renameat_internal); the target vnode is named after the source here, as exchangedata()
++ * does for both.
++ */
++static int
++hfs_rename_swap(struct vnop_renamex_args *ap)
++{
++	struct vnode *fvp = ap->a_fvp, *tvp = ap->a_tvp;
++	struct vnop_exchange_args xa;
++	int error;
++
++	if (tvp == NULLVP || fvp == tvp || !vnode_isreg(fvp) || !vnode_isreg(tvp) ||
++	    vnode_mount(fvp) != vnode_mount(tvp)) {
++		return ENOTSUP;
++	}
++	bzero(&xa, sizeof(xa));
++	xa.a_desc = &vnop_exchange_desc;
++	xa.a_fvp = fvp;
++	xa.a_tvp = tvp;
++	xa.a_options = 0;
++	xa.a_context = ap->a_context;
++	error = hfs_vnop_exchange(&xa);
++	if (error == 0) {
++		vnode_update_identity(tvp, ap->a_fdvp, ap->a_fcnp->cn_nameptr, ap->a_fcnp->cn_namelen, ap->a_fcnp->cn_hash,
++		    VNODE_UPDATE_NAME | (ap->a_fdvp != ap->a_tdvp ? VNODE_UPDATE_PARENT : 0));
++	}
++	return error;
++}
+ 
+ /*
+  * Rename a cnode.
+@@ -4548,6 +4583,9 @@
+ 	hfsmp = VTOHFS(tdvp);
+ 	
+ 	/* Check the flags first, so we can avoid grabbing locks if necessary */
++	if ((ap->a_flags & VFS_RENAME_FLAGS_MASK) == VFS_RENAME_SWAP) {
++		return hfs_rename_swap(ap);
++	}
+ 	if (ap->a_flags) {
+ 		/* These are the only flags we support for now */
+ 		if ((ap->a_flags & (VFS_RENAME_EXCL)) == 0) {
 --- a/bsd/hfs/kext-config.h
 +++ b/bsd/hfs/kext-config.h
 @@ -1,55 +1,16 @@

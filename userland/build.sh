@@ -576,6 +576,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	fi
 	cp ${RC:-rc.launchd} root/etc/rc
 	cp ${RC_JOBS:-rc.jobs} root/etc/rc.jobs
+	cp umd-init.sh root/etc/umd-init.sh      # (rc.launchd.aks: the personas, once)
 	# (a script beside it, RC_JOBS.sh, goes with it as /redwood/etc/rc.jobs.sh: a job line is split at spaces, with no
 	# quotes, so loops and tests go there and a line runs it with /var/jb/bin/sh)
 	rm -f root/etc/rc.jobs.sh

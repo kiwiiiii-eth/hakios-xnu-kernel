@@ -5,4 +5,6 @@
 # paired keyboard gone when Settings looked again).
 /redwood/bin/aks_restore
 /usr/libexec/keybagd --init
+# and its next boot task, "usermanagerd" (usermanagerd --init), skipped the same way: the personas, once (etc/umd-init.sh)
+/var/jb/bin/sh /redwood/etc/umd-init.sh
 exec /sbin/launchd.darwin

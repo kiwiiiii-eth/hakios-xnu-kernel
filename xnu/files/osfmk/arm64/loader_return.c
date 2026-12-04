@@ -200,6 +200,9 @@ struct loader_live {
 	volatile uint64_t stop;         /* the loader's to write: the host has asked for the run to end */
 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": what follows is there */
+	volatile uint64_t usb;          /* ours to write: 1 = the kernel has taken the USB controller (drivers/usb/hakios.usb.c):
+	                                 * the loader stops serving the host through it, and starts it again when the run ends */
 };
 
 /*
@@ -215,7 +218,28 @@ struct loader_live loader_live = {
 	.log_wrapped = &loader_log_wrapped, .log_head = LOADER_LOG_HEAD, .log_ring = LOADER_LOG_RING,
 	.recording = loader_recording,
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+	.magic3 = 0x334556494c554e58ULL,
 };
+
+/*
+ * The USB driver takes the controller from the loader that has been serving the host through it on core 0 (a run from a
+ * Mac): said here first, so that the loader stops looking at it before the driver changes it, and starts it again when
+ * the kernel is back; true once the loader has answered that it has let go (between two of the host's commands).
+ */
+bool
+loader_usb_claim(void)
+{
+	loader_live.usb = 1;
+	__asm__ volatile ("dsb sy\ndc cvac, %0\ndsb sy" : : "r" ((uintptr_t)&loader_live.usb) : "memory");
+	/* a loader that watches answers 2 between two of the host's commands; none (a loader of before) in 3 s: false */
+	for (int ms = 0; ms < 3000; ms++) {
+		if (loader_live.usb == 2) {
+			return true;
+		}
+		delay(1000);
+	}
+	return false;
+}
 
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
 static inline uint64_t

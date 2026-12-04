@@ -1,0 +1,8 @@
+# drivers/usb/conf: the USB port as a device (to a Mac or PC) under iOS.
+# CONFIG_HAKIOS_<NAME>=y in a defconfig builds a driver into the kernel; "standard" files are always built.
+# tools/hakios-config.py reads this file; docs/drivers-config.md says what each word means and how it reaches XNU.
+
+driver USB
+	file    bsd/dev/hakios.usb.c
+	help    the SDM845's USB controller as a device (usb=N): 1 says what the boot chain left it as, reading only; 2 takes it
+	help    (usb_after seconds in) and makes it USB Ethernet to the computer, ue0 (192.168.7.2, 169.254.7.2)

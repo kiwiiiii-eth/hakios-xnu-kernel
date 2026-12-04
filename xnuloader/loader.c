@@ -321,6 +321,9 @@ static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
 static uint8_t log_verify[sizeof(out_buf) + 8192] __attribute__((aligned(0x2000)));
 static const char *staged_data = out_buf;   /* what "upload" sends: normally the log in out_buf */
 static uint64_t staged_len;
+/* the last run's kernel log, for an "oem log" after it (a host that came back late, as after usb_take_back) */
+static const char *last_klog;
+static uint64_t last_klog_len;
 
 static void
 compose_logs(const char *klog, uint64_t klog_len)
@@ -354,6 +357,11 @@ static void
 write_logs(const char *klog, uint64_t klog_len)
 {
 	efi_block_io *bio = find_log_partition();
+
+	if (klog != NULL) {
+		last_klog = klog;
+		last_klog_len = klog_len;
+	}
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
@@ -940,6 +948,8 @@ struct kernel_live {
 	uint64_t stop;                  /* ours to write: the host wants the run to end ("oem stop") */
 	uint64_t magic2;                /* "XNULIVE2": the kernel is new enough to have what follows */
 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": ... and this */
+	uint64_t usb;                   /* the kernel's to write: it has taken the USB controller (its drivers/usb/hakios.usb.c) */
 };
 
 /*
@@ -1007,6 +1017,10 @@ static uint64_t recording_len;
 static const char *sound_data;
 static uint64_t sound_len;
 #define KERNEL_LIVE_MAGIC2      0x324556494c554e58ULL
+#define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
+/* the kernel has the USB controller: not ours to look at until it is back (usb_take_back) */
+#define KERNEL_HAS_USB(live)    ((live) != NULL && (live)->magic3 == KERNEL_LIVE_MAGIC3 && \
+                                 *(volatile const uint64_t *)&(live)->usb != 0)
 #define KERNEL_LIVE_MAGIC       0x214556494c554e58ULL
 #define OTHER_CPU_NOT_STARTED   1000    /* run_on_other_cpu(): the firmware said yes but the core never arrived */
 #define OTHER_CPU_HUNG          1001    /* ... the kernel stopped giving signs of life */
@@ -1029,6 +1043,7 @@ static const struct kernel_live *running_live;
 static int run_active;
 static uint64_t running_slide;
 static void usb_poll_command(void);
+static void usb_take_back(const struct kernel_live *live);
 
 static uint64_t
 seconds_since(uint64_t then)
@@ -2456,7 +2471,12 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		if (block_enabled) {
 			block_poll();
 		}
-		usb_poll_command();
+		if (!KERNEL_HAS_USB(live)) {
+			usb_poll_command();
+		} else if (*(volatile const uint64_t *)&live->usb == 1) {
+			/* seen, between two commands: the kernel may go on (it waits for this 2 before it touches the controller) */
+			*(volatile uint64_t *)&((struct kernel_live *)(uintptr_t)live)->usb = 2;
+		}
 		if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
@@ -3631,6 +3651,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 			screen_quiet = screen_quiet_before_run;
 			wdt_set_ms(WDT_BITE_MS);
+			usb_take_back(kernel_live);
 			if (status != 0) {
 				/* a kernel that hung may have left its own transfer list in the controller */
 				hc_take_back(status == OTHER_CPU_HUNG ? "the kernel hung" : "the kernel did not start");
@@ -3816,8 +3837,9 @@ usb_start(void)
 		print("usb: start failed %x\n", s);
 		return 0;
 	}
-	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
-	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
+	/* (kept from the first start when the controller is started again after a kernel had it: usb_take_back) */
+	if ((usb_rx_buf == NULL && EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf))) ||
+	    (usb_tx_buf == NULL && EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf)))) {
 		print("usb: no transfer buffers\n");
 		return 0;
 	}
@@ -3873,6 +3895,34 @@ usb_wait(uint8_t endpoint)
 }
 
 static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+
+/*
+ * The kernel took the controller while it ran (a run from a Mac with usb=2: drivers/usb/hakios.usb.c, which says so in its
+ * live block): our transfers and events are gone with it. Stopped and started again, as at the first start, so that the
+ * host finds the loader once more (result, log); it sees the phone leave and come back.
+ */
+static void
+usb_take_back(const struct kernel_live *live)
+{
+	efi_status s;
+
+	if (!KERNEL_HAS_USB(live) || USB == NULL) {
+		return;
+	}
+	((struct kernel_live *)(uintptr_t)live)->usb = 0;
+	print("usb: the kernel had the controller: starting it again for the host\n");
+	s = USB->stop();
+	usb_connected = 0;
+	usb_rx_queued = 0;
+	/* (the transfer buffers are taken afresh: a stop may have given them back, and a log sent from them came out cut) */
+	usb_rx_buf = usb_tx_buf = NULL;
+	if (EFI_ERROR(s)) {
+		print("usb: stop %x\n", s);
+	}
+	if (!usb_start()) {
+		print("usb: it did not start again: the host cannot reach this loader\n");
+	}
+}
 
 static int64_t
 usb_rx(uint8_t *buf, uint64_t len)
@@ -5381,6 +5431,8 @@ fb_command(char *cmd)
 			set_result("running", cp, 0);
 			fb_reply("OKAY", "");
 			log_len = 0;
+			last_klog = NULL;
+			last_klog_len = 0;
 			print("== XNULOADER run (usb) ==\n");
 			if (!run_kernel(have_cp, cp)) {
 				set_result("not-started", 0, 0);
@@ -5410,7 +5462,7 @@ fb_command(char *cmd)
 			if (busy && running_live != NULL) {
 				compose_live_log(running_live, running_slide);
 			} else {
-				compose_logs(NULL, 0);
+				compose_logs(last_klog, last_klog_len);         /* the last run's whole log, once it is back */
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {

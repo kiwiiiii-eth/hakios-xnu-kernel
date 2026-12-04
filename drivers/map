@@ -88,3 +88,4 @@ bluetooth bsd/dev/hakios.bt3990.c
 bluetooth bsd/dev/hakios.bthci.c
 bluetooth bsd/dev/hakios.btsk.c
 bluetooth iokit/Kernel/hakios.bluetooth.cpp
+usb      bsd/dev/hakios.usb.c

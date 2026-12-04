@@ -971,6 +971,8 @@ IOMobileFramebuffer::publishModes(void)
 	OSSafeReleaseNULL(color);
 }
 
+static void bbStart(void);              /* the boot screen's bar (below, by present()) */
+
 bool
 IOMobileFramebuffer::start(IOService * provider)
 {
@@ -996,6 +998,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	bbStart();                              /* (the boot screen's bar, if the loader left it up: bootbar=) */
 	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
@@ -1685,6 +1688,252 @@ IOMobileFramebuffer::reportFrameTimes(void)
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
+/*
+ * Boot-arg bootbar=N, put there by the loader when its boot screen is up (xnuloader/bootscreen.c; the mark and the
+ * bar's place from tools/mkbootlogo.py): the picture the loader left on the panel (vinfo) has the bar at N
+ * thousandths, and it is drawn on from here as far as the start has really gone -- this driver started, launchd,
+ * every program started after it (hakios_bootbar_exec, from kern_exec.c: bootbar_execs of them make the stretch up to
+ * the lock screen). Between two of those it creeps on slowly, never past the next. The first frame iOS sends
+ * that is mostly picture ends it (a fifth of a grid of its pixels lit at least: the lock screen's wallpaper): the bar
+ * full for a moment, then that frame. Frames before it -- black, or backboardd's small mark in the middle and the
+ * black after it (12-04: 10 s of them before SpringBoard's first frame) -- are not put on the panel, bootbar_hold
+ * seconds at most, so that the boot screen goes straight over to iOS.
+ */
+#define BB_BAR_X        310             /* tools/mkbootlogo.py's BS_BAR_*, on 1080 x 2340 (scaled as the loader does) */
+#define BB_BAR_Y        1330
+#define BB_BAR_W        460
+#define BB_BAR_H        10
+#define BB_TRACK        74
+#define BB_DRIVER       120             /* the stages, in thousandths */
+#define BB_LAUNCHD      200
+#define BB_SPRING       960             /* (where bootbar_execs programs take it) */
+#define BB_LAST         985
+
+/* 12-04: 119 programs after launchd when backboardd drew first, 258 at the lock screen's first frame */
+static uint32_t gBootBar, gBootBarExecs = 250, gBootBarHold = 60;
+static volatile bool gBootBarUp;                /* the boot screen is on the panel, and its bar drawn from here */
+static volatile bool gBootBarLaunchd;
+static volatile uint32_t gBootBarTarget, gBootBarCeiling, gBootBarSeen;
+static volatile uint64_t gBootBarMoved;         /* when the target last moved (mach_absolute_time) */
+static uint64_t gBootBarHeld;                   /* when the first black frame was held back */
+static IOLock * gBootBarLock;
+
+static uint32_t
+bbIsqrt(uint64_t v)
+{
+	uint64_t r = 0, bit = 1ULL << 62;
+
+	while (bit > v) {
+		bit >>= 2;
+	}
+	while (bit != 0) {
+		if (v >= r + bit) {
+			v -= r + bit;
+			r = (r >> 1) + bit;
+		} else {
+			r >>= 1;
+		}
+		bit >>= 2;
+	}
+	return (uint32_t) r;
+}
+
+/* how much of pixel (px, py) a capsule covers, 0..16 (as the loader's bs_capsule) */
+static int32_t
+bbCapsule(int32_t px, int32_t py, int32_t x, int32_t len, int32_t y, int32_t h)
+{
+	int64_t X = (int64_t) px * 16 + 8, Y = (int64_t) py * 16 + 8, r = (int64_t) h * 8;
+	int64_t left = (int64_t) x * 16 + r, right = (int64_t) (x + len) * 16 - r, cy = (int64_t) y * 16 + r;
+	int64_t dx = X < left ? left - X : X > right ? X - right : 0, dy = Y > cy ? Y - cy : cy - Y;
+	int64_t c = r + 8 - (int64_t) bbIsqrt((uint64_t) (dx * dx + dy * dy));
+
+	return c < 0 ? 0 : c > 16 ? 16 : (int32_t) c;
+}
+
+/* the bar at permille thousandths, into the boot picture (only while it is up; under gBootBarLock) */
+static void
+bbDraw(uint32_t permille)
+{
+	int32_t w = (int32_t) ((int64_t) BB_BAR_W * vinfo.v_width / 1080), h = (int32_t) ((int64_t) BB_BAR_H * vinfo.v_height / 2340);
+	int32_t x = ((int32_t) vinfo.v_width - w) / 2, y = (int32_t) ((int64_t) BB_BAR_Y * vinfo.v_height / 2340);
+	int32_t done = permille == 0 ? 0 : (int32_t) ((int64_t) w * (permille > 1000 ? 1000 : permille) / 1000);
+
+	if (done != 0 && done < h) {
+		done = h;
+	}
+	for (int32_t j = 0; j < h; j++) {
+		volatile uint32_t * row = (volatile uint32_t *) (vinfo.v_baseaddr + (uint64_t) (y + j) * vinfo.v_rowbytes);
+
+		for (int32_t i = 0; i < w; i++) {
+			int32_t track = bbCapsule(x + i, y + j, x, w, y, h);
+			int32_t part = done == 0 ? 0 : bbCapsule(x + i, y + j, x, done, y, h);
+			uint32_t grey;
+
+			if (part > track) {
+				track = part;
+			}
+			grey = (uint32_t) ((part * 255 + (track - part) * BB_TRACK) / 16);
+			row[x + i] = 0xff000000u | grey << 16 | grey << 8 | grey;
+		}
+	}
+}
+
+/* the start has got as far as t thousandths (a stage, or so many programs started) */
+static void
+bbReached(uint32_t t)
+{
+	uint32_t ceiling;
+
+	if (t <= gBootBarTarget) {
+		return;
+	}
+	if (t < BB_LAUNCHD) {
+		ceiling = BB_LAUNCHD;
+	} else if (t < BB_SPRING) {
+		ceiling = t + 3 * (BB_SPRING - BB_LAUNCHD) / (gBootBarExecs != 0 ? gBootBarExecs : 1);
+		ceiling = ceiling > BB_SPRING ? BB_SPRING : ceiling;
+	} else {
+		ceiling = BB_LAST;
+	}
+	gBootBarTarget = t;
+	gBootBarCeiling = ceiling;
+	gBootBarMoved = mach_absolute_time();
+}
+
+/* kern_exec.c: a program has started (its p_comm) */
+extern "C" void
+hakios_bootbar_exec(const char * comm)
+{
+	uint32_t n, t;
+
+	if (comm == NULL || strcmp(comm, "xpcproxy") == 0) {
+		return;                 /* (launchd's trampoline: the program it becomes is counted) */
+	}
+	if (!gBootBarLaunchd) {
+		if (strncmp(comm, "launchd", 7) == 0) {
+			gBootBarLaunchd = true;
+			bbReached(BB_LAUNCHD);
+		}
+		return;
+	}
+	if (gBootBarTarget >= 1000) {
+		return;
+	}
+	n = OSIncrementAtomic((volatile SInt32 *) &gBootBarSeen) + 1;
+	t = BB_LAUNCHD + (BB_SPRING - BB_LAUNCHD) * (n < gBootBarExecs ? n : gBootBarExecs) / (gBootBarExecs != 0 ? gBootBarExecs : 1);
+	bbReached(t);
+}
+
+/* the bar's own thread: eased toward where the start is, creeping on toward the next stage meanwhile */
+static void
+bbMain(void * arg __unused, wait_result_t result __unused)
+{
+	uint32_t shown16 = gBootBar * 16, drawnPx = ~0u;
+	int32_t w = (int32_t) ((int64_t) BB_BAR_W * vinfo.v_width / 1080);
+
+	while (gBootBarUp) {
+		uint64_t since;
+		uint32_t target = gBootBarTarget, ceiling = gBootBarCeiling, goal16, px;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - gBootBarMoved, &since);
+		since /= NSEC_PER_MSEC;
+		/* creeping: up to the next stage's mark, half of the way in 6 seconds, never all of it */
+		goal16 = target * 16 + (ceiling > target ? (uint32_t) ((uint64_t) (ceiling - target) * 16 * since / (since + 6000)) : 0);
+		if (goal16 > shown16) {
+			shown16 += (goal16 - shown16) / 6 + 1;
+		}
+		px = (uint32_t) ((uint64_t) w * shown16 / 16000);
+		if (px != drawnPx) {
+			IOLockLock(gBootBarLock);
+			if (gBootBarUp) {
+				bbDraw(shown16 / 16);
+			}
+			IOLockUnlock(gBootBarLock);
+			drawnPx = px;
+		}
+		IOSleep(33);
+	}
+}
+
+/* the driver has started: the bar is drawn from here on, if the loader left its boot screen up */
+static void
+bbStart(void)
+{
+	thread_t thread;
+	uint32_t v;
+
+	if (!PE_parse_boot_argn("bootbar", &gBootBar, sizeof(gBootBar)) || gBootBar == 0 || gBootBar >= 1000 ||
+	    PE_parse_boot_argn("-v", &v, sizeof(v))) {
+		return;
+	}
+	PE_parse_boot_argn("bootbar_execs", &gBootBarExecs, sizeof(gBootBarExecs));
+	PE_parse_boot_argn("bootbar_hold", &gBootBarHold, sizeof(gBootBarHold));
+	gBootBarLock = IOLockAlloc();
+	if (gBootBarTarget < gBootBar) {
+		gBootBarTarget = gBootBar;
+	}
+	bbReached(BB_DRIVER > gBootBar ? BB_DRIVER : gBootBar + 1);
+	gBootBarUp = true;
+	if (kernel_thread_start(bbMain, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "the boot screen's bar");
+		thread_deallocate(thread);
+	} else {
+		gBootBarUp = false;
+	}
+}
+
+/*
+ * show(): is this frame held back, the boot screen staying? Yes while it is all black (a grid of its pixels, layer 0)
+ * and bootbar_hold seconds have not gone by; otherwise the bar is drawn full, left a moment, and the boot screen ends.
+ */
+static bool
+bbHolds(MiniIOSurface ** surfaces, uint32_t width, uint32_t height)
+{
+	static uint32_t heldFrames;
+	MiniIOSurface * s = surfaces[0];
+	uint32_t lit = 0, points = 23 * 15;
+	bool black;
+	uint64_t now = mach_absolute_time(), held;
+
+	if (!gBootBarUp) {
+		return false;
+	}
+	if (s != NULL && s->info.width >= width && s->info.height >= height && surfaceHolds(s, height, width)) {
+		for (uint32_t j = 1; j < 24; j++) {
+			const uint32_t * row = (const uint32_t *) (s->pixels() + (size_t) (height * j / 24) * s->info.bytesPerRow);
+
+			for (uint32_t i = 1; i < 16; i++) {
+				uint32_t px = row[width * i / 16];
+
+				lit += ((px >> 16) & 255) >= 24 || ((px >> 8) & 255) >= 24 || (px & 255) >= 24;
+			}
+		}
+	}
+	black = lit * 5 < points;               /* (not mostly picture: held back) */
+	if (gBootBarHeld == 0) {
+		gBootBarHeld = now;
+	}
+	absolutetime_to_nanoseconds(now - gBootBarHeld, &held);
+	if (black && held < (uint64_t) gBootBarHold * NSEC_PER_SEC) {
+		if (heldFrames++ < 12) {
+			IOLog("MiniIOMobileFramebuffer: the boot screen stays: frame held back, %u of %u points lit\n", lit, points);
+		}
+		return true;
+	}
+	IOLockLock(gBootBarLock);
+	bbDraw(1000);
+	IOLockUnlock(gBootBarLock);
+	IOSleep(250);
+	IOLockLock(gBootBarLock);
+	gBootBarUp = false;
+	gBootBarTarget = 1000;
+	IOLockUnlock(gBootBarLock);
+	IOLog("MiniIOMobileFramebuffer: the boot screen ends: %s (%u of %u points lit), %u programs after launchd, "
+	    "%llu ms of frames held back\n", black ? "bootbar_hold is up" : "iOS's first frame mostly picture", lit, points,
+	    gBootBarSeen, held / NSEC_PER_MSEC);
+	return false;
+}
+
 void
 IOMobileFramebuffer::present(const uint8_t * swap)
 {
@@ -1907,6 +2156,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fSwapsWaiting--;
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 	IOLockUnlock(fSwapLock);
+	if (gBootBarUp && bbHolds(surfaces, fWidth, fHeight)) {
+		return;                         /* (the boot screen stays: this frame is all black) */
+	}
 	IOLockLock(fLock);
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);

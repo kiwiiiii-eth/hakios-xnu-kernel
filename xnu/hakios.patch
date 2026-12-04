@@ -567,20 +567,22 @@ index 13b08b5b624e..6f648fd0790a 100644
  		vnode_put(vp);
  		break;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 1d71c66629fb..25cb2157424d 100644
+index 1d71c66629fb..05c8f8b8804d 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -1157,6 +1157,9 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
+@@ -1157,6 +1157,11 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
   *		activators should not be given the opportunity to attempt
   *		to activate the image.
   */
 +/* Bring-up aid: with boot-arg systrace set, say which stage of an exec refused the image. */
 +static TUNABLE(uint32_t, exec_trace, "systrace", 0);
++/* hakios: a program started, for the boot screen's bar (iokit/Kernel/MiniIOMobileFramebuffer.cpp) */
++extern void hakios_bootbar_exec(const char *comm);
 +
  static int
  exec_mach_imgact(struct image_params *imgp)
  {
-@@ -1315,6 +1318,9 @@ grade:
+@@ -1315,6 +1320,9 @@ grade:
  	 * Actually load the image file we previously decided to load.
  	 */
  	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
@@ -590,7 +592,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	if (lret != LOAD_SUCCESS) {
  		error = load_return_to_errno(lret);
  
-@@ -2197,6 +2203,9 @@ again:
+@@ -2197,6 +2205,9 @@ again:
  	}
  
  	error = exec_check_permissions(imgp);
@@ -600,7 +602,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	if (error) {
  		goto bad;
  	}
-@@ -2640,6 +2649,58 @@ done:
+@@ -2640,6 +2651,58 @@ done:
  	return ret;
  }
  
@@ -659,7 +661,7 @@ index 1d71c66629fb..25cb2157424d 100644
  /*
   * exec_handle_file_actions
   *
-@@ -2709,7 +2770,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -2709,7 +2772,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
  
  			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
@@ -668,7 +670,7 @@ index 1d71c66629fb..25cb2157424d 100644
  			    imgp->ip_vfs_context);
  
  			error = open1(imgp->ip_vfs_context, ndp,
-@@ -3094,10 +3155,16 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3094,10 +3157,16 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	int error = 0;
  	struct persona *persona = NULL;
  
@@ -689,7 +691,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
  		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
  			return EINVAL;
-@@ -3105,12 +3172,6 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3105,12 +3174,6 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	}
  
  	persona = persona_lookup(px_persona->pspi_id);
@@ -702,7 +704,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	if (persona) {
  		persona_put(persona);
  	}
-@@ -3130,9 +3191,6 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -3130,9 +3193,6 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  	 * the kauth with a different UID/GID combo
  	 */
  	persona = persona_lookup(px_persona->pspi_id);
@@ -712,7 +714,7 @@ index 1d71c66629fb..25cb2157424d 100644
  
  	cred = kauth_cred_proc_ref(p);
  
-@@ -3158,6 +3216,48 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -3158,6 +3218,48 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  		    px_persona->pspi_gmuid);
  	}
  
@@ -761,7 +763,23 @@ index 1d71c66629fb..25cb2157424d 100644
  	ret = persona_proc_adopt(p, persona, cred);
  
  	kauth_cred_unref(&cred);
-@@ -5586,10 +5686,75 @@ bad:
+@@ -4497,6 +4599,7 @@ bad:
+ 	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+ 	if (!error && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
+ 		proc_knote(p, NOTE_EXEC);
++		hakios_bootbar_exec(p->p_comm);         /* hakios: the boot screen's bar (MiniIOMobileFramebuffer.cpp) */
+ 	}
+ 
+ 	if (imgp != NULL) {
+@@ -5078,6 +5181,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+ 	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+ 	if (exec_done && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
+ 		proc_knote(p, NOTE_EXEC);
++		hakios_bootbar_exec(p->p_comm);         /* hakios: the boot screen's bar (MiniIOMobileFramebuffer.cpp) */
+ 	}
+ 
+ 	if (imgp->ip_vp != NULLVP) {
+@@ -5586,10 +5690,75 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -837,7 +855,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -5759,6 +5924,49 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5759,6 +5928,49 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -887,7 +905,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -6636,7 +6844,23 @@ handle_mac_transition:
+@@ -6636,7 +6848,23 @@ handle_mac_transition:
  	}
  
  	/* Update the process' identity version and set the security token */
@@ -912,7 +930,7 @@ index 1d71c66629fb..25cb2157424d 100644
  	task_set_uniqueid(task);
  	set_security_token_task_internal(p, task);
  
-@@ -7538,6 +7762,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7538,6 +7766,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

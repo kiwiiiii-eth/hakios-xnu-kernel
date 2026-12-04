@@ -1561,10 +1561,48 @@ index f64d8c647365..f2e13c1aa7f3 100644
  	void *dir_pos;
  	void *dir_end;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2bbba037c2dd..14b8e3b0ba3f 100644
+index 2bbba037c2dd..1a0269a52e9c 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -7261,7 +7261,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
+@@ -3499,6 +3499,29 @@ out:
+ 	return error;
+ }
+ 
++/*
++ * hakios: "On My iPhone" in Files. fileproviderd keeps its library only on a volume that is local, writable and named
++ * "apfs" (statfs's f_fstypename; on any other it says "Non-eligible device ... non-apfs" and skips it, and Files has no
++ * local domain), and /private/var is HFS+ here (var_hfs=1). So to fileproviderd, and to nobody else, it is named "apfs":
++ * every other program -- and the kernel, which reads mnt_vfsstat -- still sees "hfs", so none of the daemons that do
++ * something else on APFS is sent down that way; what APFS alone answers, fileproviderd is refused (ENOTTY/ENOTSUP;
++ * the sync-root questions are answered in fsctl_internal). After upstream HakiOS's ramfs_fstypename_shown() (common,
++ * fs/ramfs/ramfs.c) and the OnePlus Nord 2 port's piece 0734. Boot-arg var_apfs=0: "hfs" to fileproviderd too.
++ */
++static TUNABLE(uint32_t, hakios_var_apfs, "var_apfs", 1);
++
++static void
++hakios_fstypename_shown(struct mount *mp, char *name, size_t size)
++{
++	proc_t p = current_proc();
++
++	if (!hakios_var_apfs || p == PROC_NULL || strcmp(name, "hfs") != 0 ||
++	    strcmp(mp->mnt_vfsstat.f_mntonname, "/private/var") != 0 || strcmp(proc_best_name(p), "fileproviderd") != 0) {
++		return;
++	}
++	strlcpy(name, "apfs", size);
++}
++
+ void
+ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ {
+@@ -3524,6 +3547,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	} else {
+ 		strlcpy(&sfs->f_fstypename[0], &vsfs->f_fstypename[0], MFSTYPENAMELEN);
+ 	}
++	hakios_fstypename_shown(mp, &sfs->f_fstypename[0], MFSTYPENAMELEN);
+ 	strlcpy(&sfs->f_mntonname[0], &vsfs->f_mntonname[0], MAXPATHLEN);
+ 	strlcpy(&sfs->f_mntfromname[0], &vsfs->f_mntfromname[0], MAXPATHLEN);
+ }
+@@ -7261,7 +7285,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
  	uio_t auio;
  	int error;
  	struct nameidata nd;
@@ -1573,7 +1611,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  	bool put_vnode;
  
  	if (bufsize > INT32_MAX) {
-@@ -10314,7 +10314,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
+@@ -10314,7 +10338,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
  	int spacetype = proc_is64bit(vfs_context_proc(&context)) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	off_t loff;
  	int error, numdirent;
@@ -1582,7 +1620,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  
  get_from_fd:
  	error = fp_getfvp(vfs_context_proc(&context), fd, &fp, &vp);
-@@ -10613,7 +10613,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
+@@ -10613,7 +10637,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
  	struct attrlist attributelist;
  	vfs_context_t ctx = vfs_context_current();
  	int fd = uap->fd;
@@ -1591,7 +1629,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  	kauth_action_t action;
  
  	AUDIT_ARG(fd, fd);
-@@ -10954,7 +10954,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
+@@ -10954,7 +10978,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
  	size_t mallocsize;
  	uint32_t nameiflags;
  	vfs_context_t ctx = vfs_context_current();
@@ -1600,7 +1638,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12754,6 +12754,16 @@ unlock:
+@@ -12754,6 +12778,16 @@ unlock:
  		}
  		/* Invoke the filesystem-specific code */
  		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
@@ -1617,7 +1655,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  	}
  	} /* end switch stmt */
  
-@@ -12906,7 +12916,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12906,7 +12940,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -1626,7 +1664,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12990,7 +13000,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12990,7 +13024,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -1635,7 +1673,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13048,7 @@ out:
+@@ -13038,7 +13072,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -1644,7 +1682,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  };
  
  /*
-@@ -13134,7 +13144,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13134,7 +13168,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -1653,7 +1691,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13321,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13345,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -1662,7 +1700,7 @@ index 2bbba037c2dd..14b8e3b0ba3f 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13363,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13387,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;

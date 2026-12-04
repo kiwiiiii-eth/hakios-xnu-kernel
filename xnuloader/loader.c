@@ -2930,6 +2930,9 @@ choose_window(const struct payload_info *pi)
 	return 1;
 }
 
+/* the boot screen's bar, in thousandths, when the loader hands the screen to the kernel (bootscreen.c); 0: no screen */
+static uint32_t bootbar_handoff;
+
 /*
  * Load and run the kernel from the payload. Returns when the kernel comes
  * back (panic, checkpoint, early exception); the combined log is staged and
@@ -3275,6 +3278,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		}
+		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	}
+	if (bootbar_handoff != 0) {
+		/* the boot screen is up (bootscreen.c): the kernel draws its bar on from here (MiniIOMobileFramebuffer.cpp) */
+		char num[8];
+		int m = 0;
+		uint32_t v = bootbar_handoff;
+
+		do {
+			num[m++] = (char)('0' + v % 10);
+			v /= 10;
+		} while (v > 0 && m < 7);
+		for (const char *c = "bootbar="; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		while (m > 0 && n < BOOT_LINE_LENGTH - 1) {
+			ba->commandLine[n++] = num[--m];
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}

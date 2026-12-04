@@ -21,6 +21,7 @@
  * Included by loader.c after SCREEN, print and log_buf.
  */
 #include "bootscreen_assets.h"
+#include "bootscreen_logo.h"         /* the mark and where the bar goes: tools/mkbootlogo.py */
 
 static int bs_mode;                     /* 0: off; 1: the screen and the boot's facts; 2: and the loader's log instead */
 static uint64_t bs_total;               /* the system image's bytes */
@@ -28,6 +29,7 @@ enum { BS_INFO_LINES = 5, BS_INFO_PHONE = 0, BS_INFO_STORAGE, BS_INFO_DARWIN, BS
 static char bs_info[BS_INFO_LINES][100];
 static uint32_t bs_shown = 0xffffffff;  /* the progress last drawn, in thousandths; and the phase */
 static int bs_phase;
+static int bs_read;                     /* the image was read (rdsrc=darwin): the loader's share of the bar is larger */
 
 static void
 bs_put(int32_t x, int32_t y, uint32_t grey)
@@ -181,24 +183,73 @@ bs_info_darwin(const char *how)
 static int32_t bs_y(int32_t at2340) { return (int32_t)((int64_t)at2340 * SCREEN.height / 2340); }
 static int32_t bs_x(int32_t at1080) { return (int32_t)((int64_t)at1080 * SCREEN.width / 1080); }
 
-/* the bar: a track, and the part done, its ends rounded */
+static uint32_t
+bs_isqrt(uint64_t v)
+{
+	uint64_t r = 0, bit = 1ULL << 62;
+
+	while (bit > v) {
+		bit >>= 2;
+	}
+	while (bit != 0) {
+		if (v >= r + bit) {
+			v -= r + bit;
+			r = (r >> 1) + bit;
+		} else {
+			r >>= 1;
+		}
+		bit >>= 2;
+	}
+	return (uint32_t)r;
+}
+
+/* how much of pixel (px, py) a capsule covers, 0..16: the capsule from x, len long, on the bar's row (y, h) */
+static int32_t
+bs_capsule(int32_t px, int32_t py, int32_t x, int32_t len, int32_t y, int32_t h)
+{
+	int64_t X = (int64_t)px * 16 + 8, Y = (int64_t)py * 16 + 8, r = (int64_t)h * 8;
+	int64_t left = (int64_t)x * 16 + r, right = (int64_t)(x + len) * 16 - r, cy = (int64_t)y * 16 + r;
+	int64_t dx = X < left ? left - X : X > right ? X - right : 0, dy = Y > cy ? Y - cy : cy - Y;
+	int64_t c = r + 8 - (int64_t)bs_isqrt((uint64_t)(dx * dx + dy * dy));
+
+	return c < 0 ? 0 : c > 16 ? 16 : (int32_t)c;
+}
+
+/* the bar (tools/mkbootlogo.py's place and size): a grey track, the part done white, the ends round and smoothed */
 static void
 bs_bar(uint32_t permille)
 {
-	int32_t w = bs_x(520), h = 10, x = ((int32_t)SCREEN.width - w) / 2, y = bs_y(1230), r = h / 2;
-	int32_t done = (int32_t)((int64_t)w * permille / 1000);
+	int32_t w = bs_x(BS_BAR_W), h = bs_y(BS_BAR_H), x = ((int32_t)SCREEN.width - w) / 2, y = bs_y(BS_BAR_Y);
+	int32_t done = permille == 0 ? 0 : (int32_t)((int64_t)w * (permille > 1000 ? 1000 : permille) / 1000);
 
+	if (done != 0 && done < h) {
+		done = h;
+	}
 	for (int32_t j = 0; j < h; j++) {
-		/* the inset of a round end on this row: r - sqrt(r^2 - (d/2)^2), d the row's middle from the bar's in half
-		 * pixels; in quarter pixels q = sqrt(16 r^2 - 4 d^2), rounded to whole ones */
-		int32_t d = 2 * j + 1 - h, q = 0, inset;
+		for (int32_t i = 0; i < w; i++) {
+			int32_t track = bs_capsule(x + i, y + j, x, w, y, h);
+			int32_t part = done == 0 ? 0 : bs_capsule(x + i, y + j, x, done, y, h);
 
-		while ((q + 1) * (q + 1) <= 16 * r * r - 4 * d * d) {
-			q++;
+			if (part > track) {
+				track = part;
+			}
+			bs_put(x + i, y + j, (uint32_t)((part * 255 + (track - part) * BS_BAR_TRACK) / 16));
 		}
-		inset = r - (q + 2) / 4;
-		for (int32_t i = inset; i < w - inset; i++) {
-			bs_put(x + i, y + j, i < done ? 255 : 44);
+	}
+}
+
+/* the mark (tools/mkbootlogo.py), white over black, centred as on the 6T */
+static void
+bs_draw_mark(void)
+{
+	int32_t x0 = BS_MARK_LEFT + ((int32_t)SCREEN.width - 1080) / 2, y0 = bs_y(BS_MARK_TOP);
+	uint32_t i = 0, n = (uint32_t)BS_MARK_W * BS_MARK_H;
+
+	for (const uint8_t *r = bs_mark; r + 1 < bs_mark + sizeof(bs_mark) && i < n; r += 2) {
+		for (uint32_t k = 0; k < r[0] && i < n; k++, i++) {
+			if (r[1] != 0) {
+				bs_put(x0 + (int32_t)(i % BS_MARK_W), y0 + (int32_t)(i / BS_MARK_W), r[1]);
+			}
 		}
 	}
 }
@@ -209,7 +260,7 @@ bs_status(int phrase, uint64_t done, uint64_t total)
 {
 	char numbers[40];
 	int n = 0;
-	int32_t width = bs_pictures[phrase].advance, x, y = bs_y(1280);
+	int32_t width = bs_pictures[phrase].advance, x, y = bs_y(BS_BAR_Y + BS_BAR_H + 52);
 
 	if (total != 0) {
 		uint64_t a = (done * 10 + (1ULL << 29)) >> 30, b = (total * 10 + (1ULL << 29)) >> 30;    /* tenths of 2^30 */
@@ -270,16 +321,7 @@ bs_log(void)
 	uint32_t starts[LINES], count = 0, end = log_len;
 
 	if (bs_mode == 1) {
-		int32_t y = top + (LINES - BS_INFO_LINES) * BS_LOG_HEIGHT;
-
-		bs_fill(0, top, (int32_t)SCREEN.width, LINES * BS_LOG_HEIGHT, 0);
-		for (int i = 0; i < BS_INFO_LINES; i++) {
-			if (bs_info[i][0] != 0) {
-				bs_mono(bs_info[i], sizeof(bs_info[i]), left, y, right);
-				y += BS_LOG_HEIGHT;
-			}
-		}
-		return;
+		return;                         /* the plain screen: the mark and the bar only (the facts are in the log) */
 	}
 	if (bs_mode != 2) {
 		return;
@@ -342,15 +384,24 @@ bootscreen_begin(const char *cmdline, uint64_t total)
 			row[x] = 0xff000000u;
 		}
 	}
-	bs_draw(BS_LOGO, ((int32_t)SCREEN.width - bs_pictures[BS_LOGO].advance) / 2, bs_y(980), 255);
+	bs_draw_mark();
 	bs_bar(0);
-	bs_status(BS_LOADING, 0, total);
+	if (bs_mode == 2) {
+		bs_status(BS_LOADING, 0, total);
+	}
 	bs_log();
 	bs_shown = 0;
 	bs_phase = 0;
+	bs_read = 0;
 }
 
-/* how far: reading (phase 0, the bar's first 85%) or checking (phase 1, the rest); redrawn when it moved a half percent */
+/*
+ * The loader's share of the bar: reading the image (phase 0) and checking it (phase 1) take the first BS_SHARE_READ
+ * thousandths, 85:15; the kernel and iOS's start the rest (bootbar=, MiniIOMobileFramebuffer.cpp). A boot off the
+ * flash reads nothing: its loader hands over at BS_SHARE_FLASH. Redrawn when it moved a half percent.
+ */
+#define BS_SHARE_READ  250
+#define BS_SHARE_FLASH 60
 static void
 bootscreen_progress(int phase, uint64_t done, uint64_t total)
 {
@@ -359,7 +410,9 @@ bootscreen_progress(int phase, uint64_t done, uint64_t total)
 	if (bs_mode == 0 || total == 0) {
 		return;
 	}
-	permille = phase == 0 ? (uint32_t)(done * 850 / total) : 850 + (uint32_t)(done * 150 / total);
+	permille = phase == 0 ? (uint32_t)(done * (BS_SHARE_READ * 85 / 100) / total) :
+	    BS_SHARE_READ * 85 / 100 + (uint32_t)(done * (BS_SHARE_READ - BS_SHARE_READ * 85 / 100) / total);
+	bs_read = 1;
 	if (phase == bs_phase && bs_shown != 0xffffffff && permille < bs_shown + 5 && done < total) {
 		return;
 	}
@@ -367,7 +420,7 @@ bootscreen_progress(int phase, uint64_t done, uint64_t total)
 	if (phase != bs_phase && phase == 1) {
 		bs_info_darwin("checking");
 	}
-	if (phase != bs_phase || phase == 0) {
+	if (bs_mode == 2 && (phase != bs_phase || phase == 0)) {
 		bs_status(phase == 0 ? BS_LOADING : BS_CHECKING, phase == 0 ? done : 0, phase == 0 ? total : 0);
 	}
 	bs_log();
@@ -375,15 +428,25 @@ bootscreen_progress(int phase, uint64_t done, uint64_t total)
 	bs_phase = phase;
 }
 
-/* the end: the kernel is started ("Starting HakiOS", the bar full), or the image could not be read */
+/*
+ * The end: the kernel is started -- the bar at the loader's share, and bootbar= on the kernel's command line so that
+ * it draws on from there ("Starting HakiOS" under it with bootscreen=log) -- or the image could not be read ("The
+ * system could not be loaded", on either screen).
+ */
 static void
 bootscreen_end(int ok)
 {
 	if (bs_mode == 0) {
 		return;
 	}
-	bs_bar(ok ? 1000 : bs_shown == 0xffffffff ? 0 : bs_shown);
-	bs_status(ok ? BS_STARTING : BS_FAILED, 0, 0);
+	if (ok) {
+		bs_shown = bs_read ? BS_SHARE_READ : BS_SHARE_FLASH;
+		bootbar_handoff = bs_shown;
+	}
+	bs_bar(bs_shown == 0xffffffff ? 0 : bs_shown);
+	if (bs_mode == 2 || !ok) {
+		bs_status(ok ? BS_STARTING : BS_FAILED, 0, 0);
+	}
 	bs_info_darwin(ok ? "checked" : "could not be read");
 	bs_log();
 }

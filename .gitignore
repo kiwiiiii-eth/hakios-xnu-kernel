@@ -50,6 +50,7 @@ __pycache__/
 !/xnuloader/gpt.c
 !/xnuloader/bootscreen.c
 !/xnuloader/bootscreen_assets.h
+!/xnuloader/bootscreen_logo.h
 !/xnuloader/loader.c
 !/xnuloader/mkidentity.py
 !/xnuloader/mkpayload.py
@@ -62,6 +63,7 @@ __pycache__/
 !/userland/build.sh
 !/userland/*.py
 !/userland/rc.*
+!/userland/umd-init.sh
 !/userland/com.hakios.*.plist
 !/userland/src/
 !/userland/libmini/

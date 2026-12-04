@@ -1561,7 +1561,7 @@ index f64d8c647365..f2e13c1aa7f3 100644
  	void *dir_pos;
  	void *dir_end;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2bbba037c2dd..1a0269a52e9c 100644
+index 2bbba037c2dd..53d91cb89424 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -3499,6 +3499,29 @@ out:
@@ -1638,7 +1638,7 @@ index 2bbba037c2dd..1a0269a52e9c 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12754,6 +12778,16 @@ unlock:
+@@ -12754,6 +12778,19 @@ unlock:
  		}
  		/* Invoke the filesystem-specific code */
  		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
@@ -1647,15 +1647,18 @@ index 2bbba037c2dd..1a0269a52e9c 100644
 +		 * root is it in" (_IOR('J', 74, uint64_t)), are put to every item, and on HFS+ (the data volume here) they
 +		 * end in ENOTTY, which FileProvider takes for a failure: Files' "On My iPhone" showed as empty with a file
 +		 * in it (12-04, files25). There are no sync roots here: the answer APFS gives for an item outside one, 0.
++		 * Likewise its directory statistics (_IOWR('J', 32, 40 bytes), fpfs_pkg_dirstat: a folder's total size
++		 * and count): the Local Storage extension asks them when it looks a folder up by its id, and took the
++		 * ENOTTY for "the file doesn't exist", so no folder in Files opened (12-04, files28). Zeros: no statistics.
 +		 */
-+		if (error == ENOTTY && (cmd == 0x40044a48 || cmd == 0x40084a4a) && size) {
++		if (error == ENOTTY && (cmd == 0x40044a48 || cmd == 0x40084a4a || cmd == 0xc0284a20) && size) {
 +			bzero(data, size);
 +			error = 0;
 +		}
  	}
  	} /* end switch stmt */
  
-@@ -12906,7 +12940,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12906,7 +12943,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -1664,7 +1667,7 @@ index 2bbba037c2dd..1a0269a52e9c 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12990,7 +13024,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12990,7 +13027,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -1673,7 +1676,7 @@ index 2bbba037c2dd..1a0269a52e9c 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13072,7 @@ out:
+@@ -13038,7 +13075,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -1682,7 +1685,7 @@ index 2bbba037c2dd..1a0269a52e9c 100644
  };
  
  /*
-@@ -13134,7 +13168,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13134,7 +13171,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -1691,7 +1694,7 @@ index 2bbba037c2dd..1a0269a52e9c 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13345,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13348,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -1700,7 +1703,7 @@ index 2bbba037c2dd..1a0269a52e9c 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13387,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13390,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;

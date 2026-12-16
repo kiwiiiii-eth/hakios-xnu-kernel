@@ -525,6 +525,7 @@ static uint32_t span_x = 1080, span_y = 2340;   /* the controller's coordinates:
 #define USBIN_RT_STATUS         0x10
 #define USBIN_PLUGGED_IN        0x10
 static uint32_t charger_mode = 2, charger_bit = 1;
+static bool fixed_places;       /* a replacement screen's controller: no function numbers in its table (rmi_pdt) */
 
 static bool
 rmi_pdt(void)
@@ -561,8 +562,30 @@ rmi_pdt(void)
 		irq_bit += count;
 	}
 	if (f01_data == 0 || f12_data == 0) {
-		say("rmi4: no F01 or no F12 in the table (F01 data %#x, F12 data %#x)\n", f01_data, f12_data);
-		return false;
+		uint8_t f01[6], f12[6];
+
+		/*
+		 * The controllers of replacement screens leave the table's function numbers out. Android's driver
+		 * (synaptics_driver_s3320.c, synaptics_read_register_map) never reads them: F12's bases are at 0xdd and
+		 * F01's at 0xe3, always. The same here, when the table does not say.
+		 */
+		say("rmi4: no F01 or no F12 in the table (F01 data %#x, F12 data %#x): the fixed places\n", f01_data, f12_data);
+		if (rmi_read(0xe3, f01, sizeof(f01)) != 0 || rmi_read(0xdd, f12, sizeof(f12)) != 0) {
+			say("rmi4: the fixed places: read failed (status %#x)\n", bus.last_status);
+			return false;
+		}
+		say("rmi4: 0xe3: %02x %02x %02x %02x %02x %02x; 0xdd: %02x %02x %02x %02x %02x %02x\n", f01[0], f01[1], f01[2],
+		    f01[3], f01[4], f01[5], f12[0], f12[1], f12[2], f12[3], f12[4], f12[5]);
+		/* (F12's data may be at 0; what cannot be is two functions at one place, or a bus that reads all ones) */
+		if (f01[3] == f12[3] || f01[2] == f12[2] || f01[3] == 0xff || f12[3] == 0xff) {
+			say("rmi4: no registers there either\n");
+			return false;
+		}
+		f01_query = f01[0]; f01_cmd = f01[1]; f01_ctrl = f01[2]; f01_data = f01[3];
+		f12_query = f12[0]; f12_ctrl = f12[2]; f12_data = f12[3];
+		fixed_places = true;
+		f01_irq_mask = 0x02;            /* the S3706B's order: F34, F01, F12, one source each */
+		f12_irq_mask = 0x04;
 	}
 	say("rmi4: F01 interrupt bits %#x, F12 interrupt bits %#x\n", f01_irq_mask, f12_irq_mask);
 	return true;
@@ -583,7 +606,8 @@ rmi_f01_init(void)
 	uint8_t q[21] = { 0 }, status[2] = { 0 };
 	char product[11] = { 0 };
 
-	if (rmi_write(f01_cmd, 0x01) == 0) {            /* reset */
+	/* (a replacement's controller has had its reset from the pin, and says "reset" again after each one by command) */
+	if (!fixed_places && rmi_write(f01_cmd, 0x01) == 0) {           /* reset */
 		sleep_ms(150);
 	}
 	(void)rmi_write(RMI_PAGE_SELECT, 0);
@@ -643,6 +667,40 @@ report(const uint8_t *d)
 			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 	}
+}
+
+/*
+ * A replacement's controller, as Android's int_touch() reads it: which objects there are (F12's DATA15, three registers
+ * past its base), then those objects and no more: what lies behind them is not zero here.
+ */
+static void
+fixed_places_report(void)
+{
+	static uint16_t last_there = 0xffff;
+	static unsigned said;
+	uint8_t d[F12_OBJECTS * F12_OBJECT_SIZE] = { 0 }, a[2];
+	uint16_t there;
+	unsigned count = 0;
+
+	if (rmi_read((uint8_t)(f12_data + 3), a, sizeof(a)) != 0) {
+		return;
+	}
+	there = (uint16_t)(a[0] | a[1] << 8);
+	while (count < 16 && (there >> count) != 0) {
+		count++;
+	}
+	if (count > F12_OBJECTS || (count != 0 && rmi_read(f12_data, d, count * F12_OBJECT_SIZE) != 0)) {
+		return;
+	}
+	if (there != last_there && said < 40) {
+		said++;
+		say("rmi4: objects %#x: %02x %02x %02x %02x %02x %02x %02x %02x\n", there, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+	}
+	last_there = there;
+	for (unsigned id = 0; id < F12_OBJECTS; id++) {
+		d[id * F12_OBJECT_SIZE] &= 3;
+	}
+	report(d);
 }
 
 static void
@@ -760,7 +818,7 @@ rmi4_thread(void *parameter, __unused wait_result_t result)
 		}
 	}
 	memset(last_raw, 0xa5, sizeof(last_raw));
-	{
+	if (!fixed_places) {
 		uint8_t flush[F12_OBJECTS * F12_OBJECT_SIZE];
 
 		(void)rmi_read(f12_data, flush, sizeof(flush));     /* the report waiting since the reset: read it, or no other comes */
@@ -784,7 +842,12 @@ rmi4_thread(void *parameter, __unused wait_result_t result)
 			continue;
 		}
 		errors = 0;
-		if (status[0] & 0x80) {
+		if (fixed_places) {
+			/* "not configured": the control register again, and no reset, as Android does */
+			if (status[0] & 0x80) {
+				(void)rmi_write(f01_ctrl, (uint8_t)(0x84 | (charger_bit ? 0x20 : 0)));
+			}
+		} else if (status[0] & 0x80) {
 			say("rmi4: the controller reset itself (device status %#x): set up again\n", status[0]);
 			(void)rmi_f01_init();
 		}
@@ -800,7 +863,7 @@ rmi4_thread(void *parameter, __unused wait_result_t result)
 				last_attn = attn;
 			}
 		}
-		if (ticks % 50 == 0 && said_raw < 15) {
+		if (!fixed_places && ticks % 50 == 0 && said_raw < 15) {
 			uint8_t raw[32];
 
 			if (rmi_read(f12_data, raw, sizeof(raw)) == 0 && memcmp(raw, last_raw, sizeof(raw)) != 0) {
@@ -829,7 +892,9 @@ rmi4_thread(void *parameter, __unused wait_result_t result)
 		 * report that is never read stops the reports for good.
 		 */
 		if ((status[1] & f12_irq_mask) || !pin_in(tlmm_east, GPIO_ATTN) || ticks % 10 == 0 || (peek && ticks % 50 == 0)) {
-			if (rmi_read(f12_data, d, sizeof(d)) == 0) {
+			if (fixed_places) {
+				fixed_places_report();
+			} else if (rmi_read(f12_data, d, sizeof(d)) == 0) {
 				if (!(status[1] & f12_irq_mask) && said_peek < 10) {
 					for (unsigned id = 0; id < F12_OBJECTS; id++) {
 						if (d[id * F12_OBJECT_SIZE] != 0) {
